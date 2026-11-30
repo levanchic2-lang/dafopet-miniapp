@@ -33,8 +33,8 @@ from app.main import app
 from app.models import (
     AdminUser, AnesthesiaMonitorSheet, AnesthesiaOrder, AuditLog, Customer,
     DewormingRecord, GroomingOrder, InventoryItem, InventoryTransaction, Invoice,
-    NarcoticsLedger, Pet, Prescription, PrescriptionItem, SalesOrder, Staff,
-    StaffAgentMessage, Vaccination, Visit,
+    NarcoticsLedger,     Pet, Prescription, PrescriptionItem, SalesOrder, Staff,
+    StaffAgentMessage, StaffAgentSession, Vaccination, Visit,
 )
 from app.services.staff_agent import controlled_drug_match, is_confirmation_only
 from app.time_utils import beijing_today
@@ -980,6 +980,246 @@ class StaffAgentDraftTests(unittest.TestCase):
             self.assertEqual(_counts(db), counts)
         finally:
             db.close()
+
+    def _assert_reply_hides_missing_card(self, reply):
+        self.assertNotIn("草稿已整理", reply)
+        self.assertNotIn("已准备", reply)
+        self.assertNotIn("准备好", reply)
+        self.assertNotIn("草稿在下方", reply)
+        self.assertNotIn("补充项目", reply)
+        self.assertNotIn("补充服务", reply)
+        self.assertNotIn("请核对", reply)
+        self.assertNotIn("下方", reply)
+
+    def test_clear_conversation_resets_thread_without_touching_records(self):
+        self._lock(self.customer_id, self.single_id)
+        drafted = self._draft("给小白做基础洗澡", {
+            "reply": "洗澡草稿已整理。",
+            "drafts": [{"kind": "grooming", "groomer_name": "横岗美容", "items": [{"name": "基础洗澡", "quantity": 1}]}],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        self.assertEqual(len(self._pending(drafted.json(), "grooming")), 1)
+        looked = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "尾号1111"}, headers=self.nurse,
+        )
+        self.assertEqual(looked.status_code, 200, looked.text)
+        db = SessionLocal()
+        try:
+            before = _counts(db)
+            customer_name = db.get(Customer, self.customer_id).name
+            pet_name = db.get(Pet, self.single_id).name
+            complaint = db.get(Visit, self.single_visit_id).chief_complaint
+            stock = db.get(InventoryItem, self.safe_item_id).stock_qty
+            doctor_rows = db.query(StaffAgentSession).filter(
+                StaffAgentSession.created_by == "agent_doctor",
+                StaffAgentSession.status == "open",
+            ).all()
+            self.assertGreaterEqual(len(doctor_rows), 1)
+            primary = max(doctor_rows, key=lambda row: row.id)
+            primary_id = primary.id
+            primary_messages = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == primary_id,
+            ).count()
+            self.assertGreater(primary_messages, 0)
+            extra = StaffAgentSession(status="open", created_by="agent_doctor", locked_by="横岗医生")
+            db.add(extra)
+            db.flush()
+            db.add(StaffAgentMessage(
+                session_id=extra.id, role="assistant", content="旧线程残留",
+            ))
+            extra_id = extra.id
+            nurse = db.query(StaffAgentSession).filter(
+                StaffAgentSession.created_by == "agent_nurse",
+                StaffAgentSession.status == "open",
+            ).one()
+            nurse_id = nurse.id
+            nurse_messages = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == nurse_id,
+            ).count()
+            self.assertGreater(nurse_messages, 0)
+            customers = db.query(Customer).count()
+            pets = db.query(Pet).count()
+            db.commit()
+        finally:
+            db.close()
+
+        denied = self.client.post("/api/staff-miniapp/agent/clear")
+        self.assertEqual(denied.status_code, 401, denied.text)
+        cleared = self.client.post("/api/staff-miniapp/agent/clear", headers=self.doctor)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        body = cleared.json()
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["wrote"])
+        self.assertFalse(body["locked"])
+        self.assertEqual(body["messages"], [])
+        self.assertFalse(body["identity"]["locked"])
+        self.assertIsNone(body["identity"]["customer_id"])
+        self.assertIsNone(body["identity"]["pet_id"])
+        self.assertIsNone(body["identity"]["visit_id"])
+        db = SessionLocal()
+        try:
+            closed = db.get(StaffAgentSession, primary_id)
+            self.assertEqual(closed.status, "closed")
+            self.assertIsNone(closed.locked_at)
+            self.assertIsNone(closed.locked_customer_id)
+            self.assertEqual(db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == primary_id,
+            ).count(), primary_messages)
+            still_pending = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == primary_id,
+                StaffAgentMessage.proposal_status == "pending",
+                StaffAgentMessage.proposal_kind != "lookup",
+            ).count()
+            self.assertEqual(still_pending, 0)
+            dismissed = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == primary_id,
+                StaffAgentMessage.proposal_kind == "grooming",
+                StaffAgentMessage.proposal_status == "dismissed",
+            ).count()
+            self.assertGreaterEqual(dismissed, 1)
+            leftover = db.get(StaffAgentSession, extra_id)
+            self.assertEqual(leftover.status, "closed")
+            self.assertEqual(db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == extra_id,
+                StaffAgentMessage.content == "旧线程残留",
+            ).count(), 1)
+            nurse_row = db.get(StaffAgentSession, nurse_id)
+            self.assertEqual(nurse_row.status, "open")
+            self.assertEqual(db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == nurse_id,
+            ).count(), nurse_messages)
+            opened = db.query(StaffAgentSession).filter(
+                StaffAgentSession.created_by == "agent_doctor",
+                StaffAgentSession.status == "open",
+            ).all()
+            self.assertEqual(len(opened), 1)
+            self.assertNotIn(opened[0].id, {primary_id, extra_id})
+            self.assertEqual(db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == opened[0].id,
+            ).count(), 0)
+            self.assertIsNone(opened[0].locked_at)
+            self.assertEqual(_counts(db), before)
+            self.assertEqual(db.get(Customer, self.customer_id).name, customer_name)
+            self.assertEqual(db.get(Pet, self.single_id).name, pet_name)
+            self.assertEqual(db.get(Visit, self.single_visit_id).chief_complaint, complaint)
+            self.assertEqual(db.get(InventoryItem, self.safe_item_id).stock_qty, stock)
+            self.assertEqual(db.query(Customer).count(), customers)
+            self.assertEqual(db.query(Pet).count(), pets)
+            db.query(StaffAgentSession).filter(
+                StaffAgentSession.created_by == "agent_doctor",
+                StaffAgentSession.status == "open",
+            ).update({"status": "closed"})
+            db.commit()
+        finally:
+            db.close()
+        again = self.client.post("/api/staff-miniapp/agent/clear", headers=self.doctor)
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json()["messages"], [])
+        self.assertFalse(again.json()["locked"])
+        self.assertFalse(again.json()["wrote"])
+        nurse_after = self.client.get("/api/staff-miniapp/agent", headers=self.nurse)
+        self.assertEqual(nurse_after.status_code, 200, nurse_after.text)
+        self.assertGreaterEqual(len(nurse_after.json()["messages"]), nurse_messages)
+
+    def test_misleading_empty_draft_reply_does_not_promise_a_card(self):
+        self._lock(self.customer_id, self.single_id)
+        db = SessionLocal()
+        try:
+            before = _counts(db)
+        finally:
+            db.close()
+        booked = self._draft("预约下午6点洗澡", {
+            "reply": "预约和洗澡草稿已整理，请在下方补充服务项目和美容师。",
+            "drafts": [
+                {"kind": "appointment", "appointment_time": "18:00", "service": "洗澡"},
+                {"kind": "grooming", "items": [{"name": "不存在的皇家洗护", "quantity": 1}]},
+            ],
+        })
+        self.assertEqual(booked.status_code, 200, booked.text)
+        reply = booked.json()["reply"]
+        self._assert_reply_hides_missing_card(reply)
+        self.assertIn("不能在对话里", reply)
+        self.assertIn("日历", reply)
+        self.assertIn("没有预约草稿", reply)
+        self.assertIn("没能生成美容草稿", reply)
+        self.assertIn("在售", reply)
+        self.assertIn("不会编造", reply)
+        self.assertIn("没有生成待确认卡片", reply)
+        self.assertEqual(self._pending(booked.json(), "grooming"), [])
+        self.assertEqual(self._pending(booked.json(), "appointment"), [])
+        assistants = [row["content"] for row in booked.json()["messages"] if row["role"] == "assistant" and row["content"]]
+        self.assertEqual(assistants[-1], reply)
+
+        follow = self._draft("安排三天后随访", {
+            "reply": "随访草稿已整理，请在下方补充项目。",
+            "drafts": [{"kind": "followup", "note": "三天后"}],
+        })
+        self.assertEqual(follow.status_code, 200, follow.text)
+        follow_reply = follow.json()["reply"]
+        self._assert_reply_hides_missing_card(follow_reply)
+        self.assertIn("随访页", follow_reply)
+        self.assertIn("没有生成待确认卡片", follow_reply)
+        self.assertEqual(self._pending(follow.json(), "followup"), [])
+
+        empty = self._draft("卖点东西", {
+            "reply": "商品单草稿已准备，请在下方补充项目。",
+            "drafts": [],
+        })
+        self.assertEqual(empty.status_code, 200, empty.text)
+        self._assert_reply_hides_missing_card(empty.json()["reply"])
+        self.assertIn("没有生成待确认卡片", empty.json()["reply"])
+        self.assertIn("没有任何单据被写入", empty.json()["reply"])
+
+        quiet = self._draft("嗯", {
+            "reply": "请再说一遍要办理的内容。",
+            "drafts": [],
+        })
+        self.assertEqual(quiet.status_code, 200, quiet.text)
+        self.assertEqual(quiet.json()["reply"], "请再说一遍要办理的内容。")
+        self.assertNotIn("草稿在下方", quiet.json()["reply"])
+
+        blank = self._draft("再说一次", {"reply": "", "drafts": []})
+        self.assertEqual(blank.status_code, 200, blank.text)
+        self.assertIn("没有生成待确认卡片", blank.json()["reply"])
+        self.assertNotIn("草稿已整理", blank.json()["reply"])
+        db = SessionLocal()
+        try:
+            self.assertEqual(_counts(db), before)
+        finally:
+            db.close()
+
+    def test_matched_grooming_draft_still_shows_confirm_card(self):
+        self._lock(self.customer_id, self.single_id)
+        drafted = self._draft("给小白做基础洗澡", {
+            "reply": "洗澡草稿已整理。",
+            "drafts": [{"kind": "grooming", "groomer_name": "横岗美容", "items": [{"name": "基础洗澡", "quantity": 1}]}],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        reply = drafted.json()["reply"]
+        self.assertIn("草稿在下方", reply)
+        self.assertIn("对话里回复确认不会保存", reply)
+        cards = self._pending(drafted.json(), "grooming")
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["proposal"]["status"], "pending")
+        self.assertEqual(cards[0]["proposal"]["items"][0]["name"], "基础洗澡")
+        self.client.post("/api/staff-miniapp/agent/unlock", headers=self.doctor)
+        self._lock(self.customer_id, self.single_id)
+        mixed = self._draft("预约下午6点做基础洗澡", {
+            "reply": "预约草稿和洗澡草稿都准备好了。",
+            "drafts": [
+                {"kind": "appointment", "appointment_time": "18:00"},
+                {"kind": "grooming", "groomer_name": "横岗美容", "items": [{"name": "基础洗澡", "quantity": 1}]},
+            ],
+        })
+        self.assertEqual(mixed.status_code, 200, mixed.text)
+        mixed_reply = mixed.json()["reply"]
+        self.assertIn("不能在对话里", mixed_reply)
+        self.assertIn("日历", mixed_reply)
+        self.assertIn("没有预约草稿", mixed_reply)
+        self.assertIn("草稿在下方", mixed_reply)
+        self.assertNotIn("都准备好了", mixed_reply)
+        self.assertEqual(len(self._pending(mixed.json(), "grooming")), 1)
+        self.assertEqual(self._pending(mixed.json(), "appointment"), [])
 
 
 if __name__ == "__main__":

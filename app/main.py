@@ -10098,6 +10098,18 @@ async def api_staff_miniapp_agent_unlock(request: Request, db: Session = Depends
     return state
 
 
+@app.post("/api/staff-miniapp/agent/clear")
+async def api_staff_miniapp_agent_clear(request: Request, db: Session = Depends(get_db)):
+    """结束当前员工的开放对话。不删除正式单据，也不动其他员工的会话。"""
+    from app.services.staff_agent import clear_conversation
+
+    user = _staff_agent_user(request, db)
+    session = clear_conversation(db, user.username or "")
+    _ctx, state = _staff_agent_bundle(db, user, session)
+    state["wrote"] = False
+    return state
+
+
 @app.post("/api/staff-miniapp/agent/messages")
 async def api_staff_miniapp_agent_message(
     request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
