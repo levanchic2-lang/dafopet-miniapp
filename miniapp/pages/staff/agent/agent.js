@@ -10,47 +10,21 @@ function nextFrame(fn) {
   else setTimeout(fn, 30);
 }
 
-function fieldObject(specs, fields) {
-  const form = {};
-  (specs || []).forEach((spec) => {
-    const value = fields && fields[spec.key];
-    form[spec.key] = value == null ? "" : String(value);
-  });
-  return form;
-}
-
 function decorate(messages) {
-  return (messages || []).map((row) => {
-    const item = Object.assign({}, row);
-    const proposal = item.proposal || null;
-    if (!proposal || proposal.kind === "lookup" || proposal.kind === "lookup_context") return item;
-    const fields = fieldObject(proposal.field_specs, proposal.fields);
-    const items = (proposal.items || []).map((entry) => {
-      const copy = {};
-      (proposal.item_specs || []).forEach((spec) => {
-        const value = entry[spec.key];
-        copy[spec.key] = value == null ? "" : String(value);
-      });
-      return copy;
-    });
-    item.form = { fields, items, visit_id: proposal.visit_id || 0 };
-    item.fieldRows = (proposal.field_specs || []).map((spec) => ({
-      key: spec.key, label: spec.label, readonly: !!spec.readonly, value: fields[spec.key] || ""
-    }));
-    item.itemRows = items.map((entry) => ({
-      cells: (proposal.item_specs || []).map((spec) => ({
-        key: spec.key, label: spec.label, readonly: !!spec.readonly, value: entry[spec.key] || ""
-      }))
-    }));
-    return item;
-  });
+  return (messages || []).map((row) => Object.assign({}, row));
 }
 
-function presentThread(messages, locked) {
+function presentThread(messages, locked, expandedIds) {
+  const open = expandedIds || {};
   return decorate(messages).filter((item) => {
     const proposal = item.proposal;
-    if (!proposal || proposal.kind !== "lookup") return true;
-    return !locked && proposal.status !== "retired";
+    if (proposal && (proposal.status === "dismissed" || proposal.status === "retired")) return false;
+    if (proposal && proposal.kind === "thread_note") return false;
+    if (proposal && proposal.kind === "lookup") return !locked && proposal.status !== "retired";
+    return true;
+  }).map((item) => {
+    item.expanded = !!(item.id && open[item.id]);
+    return item;
   });
 }
 
@@ -61,7 +35,7 @@ Page({
     locked: false, canChart: false, llmConfigured: true, speechConfigured: false,
     draftText: "", recording: false, startingRecording: false, elapsedLabel: "00:00",
     customerId: 0, petId: 0, visitId: 0,
-    composerPad: 0, keyboardHeight: 0
+    composerPad: 0, keyboardHeight: 0, expandedIds: {}
   },
 
   onLoad(options) {
@@ -142,9 +116,10 @@ Page({
   applyState(result, reveal) {
     const identity = result.identity || {};
     const mode = reveal === false ? "" : (reveal || "force");
+    this._threadMessages = result.messages || [];
     this.setData({
       identity, focus: result.focus || null, notice: result.notice || "",
-      messages: presentThread(result.messages, !!result.locked),
+      messages: presentThread(this._threadMessages, !!result.locked, this.data.expandedIds),
       locked: !!result.locked, canChart: !!result.can_chart,
       llmConfigured: result.llm_configured !== false,
       speechConfigured: !!result.speech_configured
@@ -292,35 +267,6 @@ Page({
 
   onDraft(e) { this.setData({ draftText: e.detail.value || "" }); },
 
-  onField(e) {
-    const index = Number(e.currentTarget.dataset.index);
-    const field = e.currentTarget.dataset.field;
-    const rowIndex = Number(e.currentTarget.dataset.rowIndex);
-    const value = e.detail.value || "";
-    this.setData({
-      [`messages[${index}].form.fields.${field}`]: value,
-      [`messages[${index}].fieldRows[${rowIndex}].value`]: value
-    });
-  },
-
-  onItemField(e) {
-    const index = Number(e.currentTarget.dataset.index);
-    const itemIndex = Number(e.currentTarget.dataset.itemIndex);
-    const cellIndex = Number(e.currentTarget.dataset.cellIndex);
-    const field = e.currentTarget.dataset.field;
-    const value = e.detail.value || "";
-    this.setData({
-      [`messages[${index}].form.items[${itemIndex}].${field}`]: value,
-      [`messages[${index}].itemRows[${itemIndex}].cells[${cellIndex}].value`]: value
-    });
-  },
-
-  chooseVisit(e) {
-    const index = Number(e.currentTarget.dataset.index);
-    const visitId = Number(e.currentTarget.dataset.visit || 0);
-    this.setData({ [`messages[${index}].form.visit_id`]: visitId });
-  },
-
   async sendText() {
     const text = (this.data.draftText || "").trim();
     if (!text || this.data.busy) return;
@@ -390,17 +336,29 @@ Page({
     }
   },
 
+  toggleCompact(e) {
+    const id = Number(e.currentTarget.dataset.id || 0);
+    if (!id) return;
+    const expandedIds = Object.assign({}, this.data.expandedIds || {});
+    expandedIds[id] = !expandedIds[id];
+    this.setData({
+      expandedIds,
+      messages: presentThread(this._threadMessages || [], this.data.locked, expandedIds)
+    });
+  },
+
   async confirmProposal(e) {
     const index = Number(e.currentTarget.dataset.index);
     const message = this.data.messages[index];
-    if (!message || this.data.busy || !message.form || !message.proposal) return;
+    if (!message || this.data.busy || !message.proposal || message.proposal.status !== "pending") return;
     const identity = this.data.identity || {};
+    const proposal = message.proposal;
     const who = [identity.customer_name, identity.pet_name].filter(Boolean).join(" / ");
     const payload = {
-      fields: message.form.fields || {},
-      items: message.form.items || [],
-      visit_id: message.form.visit_id || 0
+      fields: proposal.fields || {},
+      visit_id: proposal.visit_id || 0
     };
+    if (Array.isArray(proposal.items)) payload.items = proposal.items;
     this.setData({ busy: true, error: "" });
     let preview;
     try {

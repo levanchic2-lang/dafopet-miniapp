@@ -2,8 +2,11 @@
 
 先按电话、尾号、宠物名等检索并请人点选锁定，锁定后同一段对话可以连续办理。
 锁定后，本段里的查找结果从界面收起，原话仍留在库里备查；更换客户不会把已收起的结果翻出来。
-模型只产出结构化草稿。页面按钮确认后，才调用与现有开单页相同的写入逻辑。
-对话里回复「确认」不会落库。
+能办理的事项写成对话里的短句（项目、数量、价格），句下只有「确认」和「不采用」。
+点确认并在页面上再次确认后，才调用与现有开单页相同的写入逻辑。
+对话里打出「确认」不会落库，也不会收起还没确认的句子。
+员工改口、点不采用或更换客户/宠物后，旧的待确认句子从界面消失，数据库仍保留。
+已经写入的只留一行，例如「已开：血常规」。
 """
 from __future__ import annotations
 
@@ -69,7 +72,8 @@ _CONFIRM_ONLY = re.compile(
     r"^(确认|是的?|对的?|好的?|可以|行|ok|okay|yes|确定|同意)[。.!！\s]*$",
     re.IGNORECASE,
 )
-_CONFIRM_SUFFIX = "草稿在下方。请核对客户、宠物、项目、数量和价格，点页面上的确认才会写入。对话里回复确认不会保存。"
+_CONFIRM_SUFFIX = "点确认才会写入。对话里回复确认不会保存。"
+CONFIRM_REFUSAL = "对话里回复确认不会锁定客户，也不会写入单据。请点办理那一句下面的确认。"
 _NO_CARD = "这次没有生成待确认卡片，没有任何单据被写入。"
 _GROOMING_MISS = "没能生成美容草稿。请说出当前门店在售的服务名称，系统不会编造项目。"
 _CALENDAR_DEFERRAL = re.compile(
@@ -105,7 +109,7 @@ STAFF_AGENT_SYSTEM = """你是宠物医院员工小程序里的对话助手。�
 必须遵守：
 1. 只根据员工明确说过的事实整理，禁止编造检查结果、诊断、药名、剂量、价格或客户没说过的项目。
 2. 不要更换已经锁定的客户或宠物，不要新建客户。
-3. 员工只回复「确认」「是」「好」时，drafts 必须是空数组，reply 请对方去点页面上的核对按钮。
+3. 员工只回复「确认」「是」「好」时，drafts 必须是空数组，reply 请对方点对话里那一句下面的确认。不要让员工去填表单。
 4. 管控药、麻醉药、精神药品不要放进 prescription 或 sales。可以放进 anesthesia_order 的计划用药。不要生成实际给药、开瓶、结束监护。
 5. 不要生成检查报告、收款、退款、发药、作废、删除。检查单可以生成，检查报告不要生成。
 6. 系统能办理的 kind 有：visit_chart、prescription、exam、anesthesia_order、anesthesia_monitor、grooming、sales、vaccine、deworming、appointment。其它诉求只在 reply 里说明还不能办，不要编一种新 kind。同一句话里有多件事时，每一件能办理的都要放进 drafts，不要因为另一件还不能办就整句只回复拒绝。
@@ -557,7 +561,7 @@ def _base_proposal(kind: str, title: str, effect: str, confirm_label: str) -> di
 
 def _visit_mode(ctx: TurnContext, create_new: bool) -> tuple[bool, list[dict], int | None, str]:
     if create_new or wants_new_visit(ctx.doctor_text):
-        return True, [], None, "确认后将新建一份门诊病历，并写入下方主诉、体格检查、诊断、治疗计划和备注。不会结束病历，也不会收款。"
+        return True, [], None, "确认后将新建一份门诊病历，并写入主诉、体格检查、诊断、治疗计划和备注。不会结束病历，也不会收款。"
     if len(ctx.opens) == 1:
         visit = ctx.opens[0]
         return False, [], visit.id, (
@@ -565,12 +569,12 @@ def _visit_mode(ctx: TurnContext, create_new: bool) -> tuple[bool, list[dict], i
             "不会新建第二份，也不会改已结束病历。"
         )
     if not ctx.opens:
-        return True, [], None, "该宠物没有未结束病历。确认后将新建一份门诊病历，并写入下方字段。不会收款。"
+        return True, [], None, "该宠物没有未结束病历。确认后将新建一份门诊病历，并写入主诉、体格检查、诊断、治疗计划和备注。不会收款。"
     selected = None
     if ctx.session.visit_id and any(row.id == ctx.session.visit_id for row in ctx.opens):
         selected = ctx.session.visit_id
     return False, [_visit_choice(row) for row in ctx.opens], selected, (
-        "该宠物有多份未结束病历，请先点选一份。确认后只写入点中的那一份。"
+        "该宠物有多份未结束病历，请先回复病历号。确认后只写入对上的那一份。"
         "不会自动挑一份，也不会改已结束病历。若要另开，请在对话里说明新建病历。"
     )
 
@@ -707,7 +711,7 @@ def prepare_anesthesia_order(ctx: TurnContext, raw: dict) -> tuple[dict | None, 
     if vet not in set(ctx.catalog["vets"]):
         vet = ctx.actor if ctx.actor in set(ctx.catalog["vets"]) else ""
         if not vet:
-            warnings.append("麻醉医师需要从当前门店在职医生里选择，确认前请在草稿里填写。")
+            warnings.append("麻醉医师需要从当前门店在职医生里选择，请在对话里说明姓名。")
     create_new, choices, selected, _visit_effect = _visit_mode(ctx, False)
     if create_new:
         choices, selected = [], None
@@ -1178,9 +1182,9 @@ def _exam_visit_plan(ctx: TurnContext) -> tuple[list[dict], int | None, str]:
     selected = None
     if ctx.session.visit_id and any(row.id == ctx.session.visit_id for row in ctx.opens):
         selected = ctx.session.visit_id
-    hint = "该宠物有多份未结束病历，请先点选一份。未点选不会写入，也不会新建病历"
+    hint = "该宠物有多份未结束病历，请先回复病历号。未说明不会写入，也不会新建病历"
     if selected:
-        hint = f"已从病历进入，预选病历 #{selected}。也可以改点另一份未结束病历。未点选不会写入"
+        hint = f"已从病历进入，预选病历 #{selected}。也可以回复另一个病历号。未说明不会写入"
     return [_visit_choice(row) for row in ctx.opens], selected, hint
 
 
@@ -1809,8 +1813,18 @@ def _is_lookup_kind(kind: str) -> bool:
 
 
 def _history_for_model(rows: list[StaffAgentMessage]) -> list[dict[str, str]]:
-    # 查找原文只在未锁定时给人点选，锁定后不再送进模型，避免尾号被当成下一句病情。
-    usable = [row for row in rows if not _is_lookup_kind(row.proposal_kind or "")]
+    # 查找原文、已收起的待确认句、只为介绍已放弃草稿的旁白，都不再送进模型。
+    usable = []
+    for row in rows:
+        kind = row.proposal_kind or ""
+        status = row.proposal_status or ""
+        if _is_lookup_kind(kind):
+            continue
+        if kind == "thread_note" and status == "retired":
+            continue
+        if status == "dismissed" and kind:
+            continue
+        usable.append(row)
     history = []
     for row in usable[-12:]:
         if row.role not in {"user", "assistant"}:
@@ -1891,11 +1905,12 @@ def settle_turn_reply(
     if proposals:
         reply = _plain(raw_reply, 2000)
         reply = _drop_matching_sentences(reply, _EXAM_REFUSAL)
+        reply = _drop_matching_sentences(reply, _CARD_CLAIM)
         reply = _drop_calendar_deferral(reply) if has_appointment else _drop_appointment_claims(reply)
         if booking and not has_appointment:
             reply = _drop_calendar_deferral(reply)
         if not reply:
-            reply = "草稿已整理，请在页面上核对后再确认。"
+            reply = "按下面的内容办理。"
         if grooming_unmatched:
             reply = _append_unique(reply, _GROOMING_MISS)
         return _append_unique(with_warnings(reply), _CONFIRM_SUFFIX)
@@ -2104,6 +2119,11 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
         if proposal:
             proposals.append(proposal)
     grooming_unmatched = grooming_dropped and not any(row.get("kind") == "grooming" for row in proposals)
+    if _is_accidental((ctx.doctor_text or "").strip()):
+        proposals = []
+        warnings = []
+        drafts = []
+        grooming_unmatched = False
     reply = settle_turn_reply(
         str(data.get("reply") or ""),
         proposals,
@@ -2191,6 +2211,7 @@ def dismiss_pending(db: Session, session: StaffAgentSession) -> None:
     ).all()
     for row in rows:
         row.proposal_status = "dismissed"
+    _hide_orphan_intros(db, session)
 
 
 def _lock_notice(customer: Customer, pet: Pet | None) -> str:
@@ -2266,7 +2287,714 @@ def _retire_search_turns(db: Session, session: StaffAgentSession) -> int:
 
 
 def _visible_thread_row(row: StaffAgentMessage) -> bool:
-    return not (_is_lookup_kind(row.proposal_kind or "") and (row.proposal_status or "") == "retired")
+    kind = row.proposal_kind or ""
+    status = row.proposal_status or ""
+    if status == "retired" and (_is_lookup_kind(kind) or kind == "thread_note"):
+        return False
+    if status == "dismissed" and kind and not _is_lookup_kind(kind):
+        return False
+    return True
+
+
+_KIND_NOUN = {
+    "visit_chart": "病历",
+    "prescription": "处方草稿",
+    "exam": "检查",
+    "anesthesia_order": "麻醉单",
+    "anesthesia_monitor": "麻醉监护",
+    "grooming": "美容",
+    "sales": "商品",
+    "vaccine": "疫苗",
+    "deworming": "驱虫",
+    "appointment": "预约",
+}
+_KIND_ALIAS = {
+    "visit_chart": ("病历", "病例"),
+    "prescription": ("处方", "处方草稿"),
+    "exam": ("检查", "检查单"),
+    "anesthesia_order": ("麻醉单",),
+    "anesthesia_monitor": ("麻醉监护",),
+    "grooming": ("美容", "美容单", "洗澡"),
+    "sales": ("商品", "商品单"),
+    "vaccine": ("疫苗",),
+    "deworming": ("驱虫",),
+    "appointment": ("预约",),
+}
+_OPEN_QUESTION = re.compile(
+    r"[？?]|哪种|哪一项|哪一种|什么疫苗|什么检查|请补充|请再说|请改说|没有说清|没说清|目录里"
+)
+_GLOBAL_REDO = re.compile(r"不对|不是这个|重新(?:来|说|开)|全部(?:改|重)|都改|只(?:开|要|留)|都不用|全部不")
+_ADDITIVE = re.compile(r"另外|再开|还要|再加上|同时")
+_REJECT_WORD = re.compile(r"不采用|先不采用|不用了|不要了|不要|不用|取消|放弃")
+_DISMISS_BARE = re.compile(
+    r"^(?:先不采用|不采用|不用了|不要了|先不要|先别用|算了|取消|放弃)"
+    r"(?:这张|这份|这个|这句)?[了呢吧啊。.!！\s]*$"
+)
+_DISMISS_ALL = re.compile(r"全部|都(?:不|不用|不要)")
+_ACCIDENTAL = re.compile(r"^(?:[嗯啊哦呃额哈呵]+|谢谢|收到|知道了|在吗)[。.!！\s]*$")
+_CHAT_QTY = re.compile(
+    r"^(?:把|将)?(?P<target>.{0,30}?)?(?:的)?(?:数量|次数)"
+    r"(?:改成|改为|换成|改到)\s*(?P<num>\d+(?:\.\d+)?)"
+    r"\s*(?:个|次|支|片|瓶|罐|盒|ml|毫升|份)?[。.!！\s]*$"
+)
+_CHAT_PRICE = re.compile(
+    r"^(?:把|将)?(?P<target>.{0,30}?)?(?:的)?(?:单价|价格)"
+    r"(?:改成|改为|换成|改到)\s*(?P<num>\d+(?:\.\d+)?)\s*(?:元)?[。.!！\s]*$"
+)
+_CHAT_VISIT = re.compile(
+    r"^(?:挂到|用|写入|选|放到)?\s*病历\s*#?\s*(?P<vid>\d+)\s*[。.!！\s]*$"
+)
+_VISIT_KINDS = frozenset({
+    "visit_chart", "prescription", "exam", "anesthesia_order", "anesthesia_monitor",
+})
+_FRESH_ORDER = re.compile(r"开|预约|写病历|写病例|处方|卖|洗澡")
+_EDIT_NOT_ORDER = re.compile(r"开|预约|写病历|写病例|卖|洗澡")
+
+
+def _kind_cues() -> dict[str, re.Pattern]:
+    return {
+        "exam": _EXAM_CUE,
+        "vaccine": _VACCINE_CUE,
+        "deworming": _DEWORM_CUE,
+        "grooming": _GROOM_EXTRA_CUE,
+        "sales": _SALES_EXTRA_CUE,
+        "visit_chart": _CHART_CUE,
+        "prescription": _RX_CUE,
+        "appointment": _BOOKING_TEXT,
+        "anesthesia_order": re.compile(r"麻醉单|麻醉药|开麻醉"),
+        "anesthesia_monitor": re.compile(r"麻醉监护"),
+    }
+
+
+def _kinds_mentioned(text: str) -> set[str]:
+    found = set()
+    for kind, pattern in _kind_cues().items():
+        if pattern.search(text or ""):
+            found.add(kind)
+    return found
+
+
+def _question_subject_kinds(text: str) -> set[str]:
+    found = set()
+    for part in re.split(r"[。！？?\n]", text or ""):
+        if not part.strip():
+            continue
+        if not re.search(r"请|没有|哪种|哪一|什么|目录|补充|说清|改说", part):
+            continue
+        found |= _kinds_mentioned(part)
+    return found
+
+
+def _is_accidental(text: str) -> bool:
+    raw = (text or "").strip()
+    if _ACCIDENTAL.match(raw):
+        return True
+    compact = re.sub(r"[\s。.!！?？,，~～]+", "", raw)
+    return not compact
+
+
+def is_dismiss_only(text: str) -> bool:
+    """整句只是在放弃待确认内容，不是一句新的办理请求。"""
+    raw = (text or "").strip()
+    if not raw or is_confirmation_only(raw) or _is_accidental(raw):
+        return False
+    if _DISMISS_BARE.match(raw):
+        return True
+    if not _REJECT_WORD.search(raw) or len(raw) > 36:
+        return False
+    if _FRESH_ORDER.search(raw):
+        return False
+    return True
+
+
+def _proposal_names(payload: dict) -> list[str]:
+    names: list[str] = []
+    for item in payload.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        for key in ("name", "drug_name", "item_name"):
+            value = str(item.get(key) or "").strip()
+            if value:
+                names.append(value)
+                break
+    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+    if not names:
+        for key in ("item_name", "service_name", "procedure", "chief_complaint", "diagnosis"):
+            value = str(fields.get(key) or "").strip()
+            if value:
+                names.append(value)
+                break
+    deduped: list[str] = []
+    for name in names:
+        if name not in deduped:
+            deduped.append(name)
+    return deduped
+
+
+def _num_text(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if number < 0:
+        return ""
+    return _trim_num(number)
+
+
+def ready_chat_line(kind: str, payload: dict) -> str:
+    """待确认句：项目、数量、价格和会写入什么。不是表单。"""
+    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+    items = [row for row in (payload.get("items") or []) if isinstance(row, dict)]
+    facts: list[str] = []
+    if kind == "visit_chart":
+        parts = []
+        for key, label in (
+            ("chief_complaint", "主诉"), ("physical_exam", "体格检查"),
+            ("diagnosis", "诊断"), ("treatment_plan", "治疗计划"),
+        ):
+            value = str(fields.get(key) or "").strip()
+            if value:
+                parts.append(f"{label}{value}")
+        facts.append("，".join(parts) if parts else "病历")
+    elif kind == "appointment":
+        service = str(fields.get("service_name") or fields.get("category_label") or "预约")
+        when = " ".join(
+            part for part in (
+                str(fields.get("appointment_date") or "").strip(),
+                str(fields.get("appointment_time") or "").strip(),
+            ) if part
+        )
+        bit = service
+        if when:
+            bit += f"，{when}"
+        store = str(fields.get("store_label") or "").strip()
+        if store:
+            bit += f"，{store}"
+        facts.append(bit)
+    elif kind == "anesthesia_monitor":
+        procedure = str(fields.get("procedure") or "").strip() or "麻醉监护"
+        bit = procedure
+        if fields.get("anesthetist"):
+            bit += f"，麻醉医师{fields.get('anesthetist')}"
+        facts.append(bit)
+    elif kind == "prescription":
+        for item in items:
+            name = str(item.get("drug_name") or "药品")
+            bits = [name]
+            if item.get("route"):
+                bits.append(str(item["route"]))
+            dose = f"{_num_text(item.get('dose_amount'))}{item.get('dose_unit') or ''}".strip()
+            if dose:
+                bits.append(f"一次{dose}")
+            times = _num_text(item.get("times_per_day"))
+            if times:
+                bits.append(f"一天{times}次")
+            if item.get("duration_days"):
+                bits.append(f"{item.get('duration_days')}天")
+            qty = _num_text(item.get("quantity_num"))
+            if qty:
+                bits.append(f"共{qty}{item.get('quantity_unit') or ''}")
+            facts.append("，".join(bits))
+    elif kind in {"vaccine", "deworming"}:
+        name = str(fields.get("item_name") or _KIND_NOUN.get(kind) or "项目")
+        qty = _num_text(fields.get("quantity") or (1 if kind == "vaccine" else ""))
+        price = _num_text(fields.get("unit_price"))
+        bit = name
+        if qty:
+            bit += f"，数量 {qty}"
+        if price:
+            bit += f"，单价 {price}"
+        if kind == "deworming" and str(fields.get("weight_kg") or "").strip():
+            bit += f"，体重 {fields.get('weight_kg')} 公斤"
+        facts.append(bit)
+    else:
+        for item in items:
+            name = str(item.get("name") or item.get("drug_name") or item.get("item_name") or "项目")
+            qty = _num_text(item.get("quantity") if "quantity" in item else item.get("total_qty"))
+            unit = str(item.get("unit") or item.get("total_unit") or "")
+            price = _num_text(item.get("unit_price")) if item.get("unit_price") not in (None, "") else ""
+            bit = name
+            if qty:
+                bit += f"，数量 {qty}{unit}"
+            if price:
+                bit += f"，单价 {price}"
+            facts.append(bit)
+    body = "；".join(fact for fact in facts if fact) or _KIND_NOUN.get(kind, "这项")
+    tail = {
+        "visit_chart": "点确认后写入病历，不收款。",
+        "prescription": "点确认后只存处方草稿，不扣库存、不收费、不发药。",
+        "exam": "点确认后写入检查单，不自动收款，不上传报告。",
+        "anesthesia_order": "点确认后开麻醉单，不扣库存、不发药。",
+        "anesthesia_monitor": "点确认后开启麻醉监护，不开瓶、不给药。",
+        "grooming": "点确认后开美容单，不自动收款。",
+        "sales": "点确认后开商品单，不自动收款。",
+        "vaccine": "点确认后开疫苗，不自动收款。",
+        "deworming": "点确认后开驱虫，不自动收款。",
+        "appointment": "点确认后写入日历，不开单、不收款、不扣库存。",
+    }.get(kind, "点确认后才会写入。")
+    extra = ""
+    visit_id = int(payload.get("visit_id") or 0)
+    choices = payload.get("choices") or []
+    if visit_id:
+        extra = f"挂到病历 #{visit_id}。"
+    elif choices:
+        ids = [str(row.get("id")) for row in choices if isinstance(row, dict) and row.get("id")]
+        shown = "、".join(f"#{item}" for item in ids[:4])
+        extra = f"有多份未结束病历（{shown}），回复病历号后再点确认。"
+    return _plain(f"{body}。{tail}{extra}", 800)
+
+
+def confirmed_summary(kind: str, payload: dict) -> str:
+    names = _proposal_names(payload)
+    label = "、".join(names[:4]) if names else _KIND_NOUN.get(kind, "单据")
+    if len(names) > 4:
+        label += "等"
+    if kind == "visit_chart":
+        prefix = "已写"
+    elif kind == "prescription":
+        prefix = "已存草稿"
+    elif kind == "appointment":
+        prefix = "已约"
+    else:
+        prefix = "已开"
+    return f"{prefix}：{label}"
+
+
+def _session_rows(db: Session, session: StaffAgentSession) -> list[StaffAgentMessage]:
+    return db.query(StaffAgentMessage).filter(
+        StaffAgentMessage.session_id == session.id,
+    ).order_by(StaffAgentMessage.id.asc()).all()
+
+
+def _is_action_pending(row: StaffAgentMessage) -> bool:
+    return (row.proposal_status or "") == "pending" and (row.proposal_kind or "") in PREPARERS
+
+
+def _pending_action_rows(db: Session, session: StaffAgentSession) -> list[StaffAgentMessage]:
+    return [row for row in _session_rows(db, session) if _is_action_pending(row)]
+
+
+def _clean_target(text: str) -> str:
+    target = re.sub(r"^[把将]", "", (text or "").strip())
+    return target.strip("的 ").strip()
+
+
+def _row_labels(row: StaffAgentMessage, payload: dict) -> list[str]:
+    labels = _proposal_names(payload) + list(_KIND_ALIAS.get(row.proposal_kind or "", ()))
+    title = str(payload.get("title") or "").strip()
+    if title:
+        labels.append(title)
+    return [label for label in labels if label]
+
+
+def _row_matches_target(row: StaffAgentMessage, payload: dict, target: str) -> bool:
+    if not target:
+        return True
+    return any(target in label or label in target for label in _row_labels(row, payload))
+
+
+def _select_dismiss_targets(pending: list[StaffAgentMessage], text: str) -> list[StaffAgentMessage]:
+    if not pending:
+        return []
+    if _DISMISS_ALL.search(text or ""):
+        return list(pending)
+    named = []
+    for row in pending:
+        if _row_matches_target(row, _proposal(row), _clean_target(text)):
+            # bare phrases like 不采用 also contain no item name; matching aliases
+            # inside "不采用" should not hit every card. Require an explicit label.
+            labels = _row_labels(row, _proposal(row))
+            if any(label and label in (text or "") for label in labels):
+                named.append(row)
+    if named:
+        return named
+    if _DISMISS_BARE.match((text or "").strip()):
+        return [pending[-1]]
+    return []
+
+
+def _explicitly_rejected(pending: list[StaffAgentMessage], text: str) -> list[StaffAgentMessage]:
+    if not _REJECT_WORD.search(text or ""):
+        return []
+    return _select_dismiss_targets(pending, text) if not _DISMISS_BARE.match((text or "").strip()) else []
+
+
+def _previous_turn_pending(rows: list[StaffAgentMessage]) -> list[StaffAgentMessage]:
+    last_user = None
+    for index, row in enumerate(rows):
+        if (row.role or "") == "user" and not _is_lookup_kind(row.proposal_kind or ""):
+            last_user = index
+    segment = rows if last_user is None else rows[last_user + 1:]
+    return [row for row in segment if _is_action_pending(row)]
+
+
+def _previous_assistant_text(rows: list[StaffAgentMessage]) -> str:
+    last_user = None
+    for index, row in enumerate(rows):
+        if (row.role or "") == "user" and not _is_lookup_kind(row.proposal_kind or ""):
+            last_user = index
+    segment = rows if last_user is None else rows[last_user + 1:]
+    parts = []
+    for row in segment:
+        if (row.role or "") == "assistant" and (row.content or "").strip():
+            parts.append(row.content.strip())
+    return "\n".join(parts)
+
+
+def _is_clarifying_reply(text: str, previous_assistant: str) -> bool:
+    raw = (text or "").strip()
+    if not raw or not previous_assistant:
+        return False
+    if not (_question_subject_kinds(previous_assistant) or _OPEN_QUESTION.search(previous_assistant)):
+        return False
+    if re.search(r"不对|不是这个|改成|换成|改为|重新", raw):
+        return False
+    if len(raw) > 32 or _FRESH_ORDER.search(raw):
+        return False
+    return True
+
+
+def _focus_kinds(text: str, previous_assistant: str, pending: list[StaffAgentMessage]) -> set[str]:
+    mentioned = _kinds_mentioned(text)
+    for row in pending:
+        for name in _proposal_names(_proposal(row)):
+            if len(name) >= 2 and name in (text or ""):
+                mentioned.add(row.proposal_kind or "")
+    mentioned.discard("")
+    if mentioned:
+        return mentioned
+    question = _question_subject_kinds(previous_assistant)
+    named_pending = set()
+    for row in pending:
+        if _proposal_names(_proposal(row)):
+            named_pending.add(row.proposal_kind or "")
+    unanswered = {kind for kind in question if kind not in named_pending}
+    if unanswered and len((text or "").strip()) <= 32:
+        return unanswered
+    return set()
+
+
+def _same_card_identity(row: StaffAgentMessage, proposal: dict) -> bool:
+    old_names = _proposal_names(_proposal(row))
+    new_names = _proposal_names(proposal)
+    return bool(old_names) and old_names == new_names
+
+
+def settle_visible_drafts(db: Session, session: StaffAgentSession, text: str, proposals: list[dict]) -> list[dict]:
+    """决定这句新话要收起哪些未确认句子，以及哪些新草稿要追加。
+
+    同一种草稿被重新说一遍，就收起旧的未确认句。
+    接着追问、补名称或只改其中一项时，别的未确认句留着。
+    纯「确认」、空话和没有生成新句子的闲聊不收起。
+    已经写入的一行不动。
+    """
+    clean = [
+        row for row in proposals
+        if isinstance(row, dict) and (row.get("kind") or "") in PREPARERS
+    ]
+    raw = (text or "").strip()
+    if not raw or is_confirmation_only(raw) or _is_accidental(raw):
+        return clean
+    pending = _pending_action_rows(db, session)
+    if not pending or is_dismiss_only(raw):
+        return clean
+    rows = _session_rows(db, session)
+    previous = _previous_assistant_text(rows)
+    if not clean:
+        for row in _explicitly_rejected(pending, raw):
+            row.proposal_status = "dismissed"
+        return clean
+    if _is_clarifying_reply(raw, previous):
+        focus = _focus_kinds(raw, previous, pending)
+        kept = []
+        for proposal in clean:
+            kind = proposal.get("kind") or ""
+            existing = [row for row in pending if row.proposal_kind == kind and _is_action_pending(row)]
+            if focus and kind in focus:
+                if existing and _same_card_identity(existing[-1], proposal):
+                    continue
+                for row in existing:
+                    row.proposal_status = "dismissed"
+                kept.append(proposal)
+            elif not existing and (not focus or kind in focus):
+                kept.append(proposal)
+        return kept
+    new_kinds = {(row.get("kind") or "") for row in clean}
+    for row in pending:
+        if row.proposal_kind in new_kinds and _is_action_pending(row):
+            row.proposal_status = "dismissed"
+    drop_ids = {row.id for row in _explicitly_rejected(pending, raw)}
+    if _GLOBAL_REDO.search(raw) and not _ADDITIVE.search(raw):
+        drop_ids.update(row.id for row in _previous_turn_pending(rows))
+    for row in pending:
+        if row.id in drop_ids and _is_action_pending(row) and row.proposal_kind not in new_kinds:
+            row.proposal_status = "dismissed"
+    return clean
+
+
+def _later_real_staff_request(rows: list[StaffAgentMessage], start: int) -> bool:
+    for row in rows[start:]:
+        if (row.role or "") != "user" or _is_lookup_kind(row.proposal_kind or ""):
+            continue
+        text = (row.content or "").strip()
+        if not text or is_confirmation_only(text) or is_dismiss_only(text) or _is_accidental(text):
+            continue
+        return True
+    return False
+
+
+def _hide_orphan_intros(db: Session, session: StaffAgentSession) -> None:
+    """待确认句都收起后，只负责介绍它们的助手旁白也收起。用户原话和锁定提示留下。"""
+    rows = _session_rows(db, session)
+    bounds = [index for index, row in enumerate(rows) if (row.role or "") == "user"]
+    if not bounds:
+        return
+    bounds.append(len(rows))
+    for start, end in zip(bounds, bounds[1:]):
+        segment = rows[start:end]
+        cards = [
+            row for row in segment
+            if (row.proposal_kind or "") in PREPARERS
+        ]
+        if not cards:
+            continue
+        if any((row.proposal_status or "") in {"pending", "confirmed"} for row in cards):
+            continue
+        if not all((row.proposal_status or "") == "dismissed" for row in cards):
+            continue
+        later_request = _later_real_staff_request(rows, end)
+        for row in segment:
+            if (row.role or "") != "assistant" or not _is_plain_bubble(row):
+                continue
+            text = row.content or ""
+            if text.startswith("已锁定"):
+                continue
+            if _OPEN_QUESTION.search(text) and not later_request:
+                continue
+            row.proposal_kind = "thread_note"
+            row.proposal_status = "retired"
+
+
+def _record_plain_exchange(db, session, text: str, reply: str) -> None:
+    _add_message(db, session, role="user", content=text)
+    _add_message(db, session, role="assistant", content=reply)
+    db.commit()
+
+
+def record_dismiss_phrase(db, session, text: str) -> str:
+    pending = _pending_action_rows(db, session)
+    targets = _select_dismiss_targets(pending, text)
+    for row in targets:
+        row.proposal_status = "dismissed"
+    if not pending:
+        reply = "当前没有待确认的内容，没有写入。"
+    elif not targets:
+        reply = "没有对上要放弃的那一句，其他待确认内容还在。没有写入。"
+    elif len(targets) == len(pending):
+        reply = "已不采用，没有写入。"
+    else:
+        reply = "已不采用这句，其他待确认内容还在。没有写入。"
+    _add_message(db, session, role="user", content=text)
+    _add_message(db, session, role="assistant", content=reply)
+    _hide_orphan_intros(db, session)
+    db.commit()
+    return reply
+
+
+def _parse_chat_edit(text: str) -> dict | None:
+    raw = (text or "").strip()
+    if not raw or is_confirmation_only(raw) or is_dismiss_only(raw):
+        return None
+    qty = _CHAT_QTY.match(raw)
+    if qty:
+        target = _clean_target(qty.group("target") or "")
+        if not _EDIT_NOT_ORDER.search(target):
+            return {"mode": "qty", "target": target, "number": qty.group("num")}
+    price = _CHAT_PRICE.match(raw)
+    if price:
+        target = _clean_target(price.group("target") or "")
+        if not _EDIT_NOT_ORDER.search(target):
+            return {"mode": "price", "target": target, "number": price.group("num")}
+    visit = _CHAT_VISIT.match(raw)
+    if visit:
+        return {"mode": "visit", "target": "", "visit_id": int(visit.group("vid"))}
+    return None
+
+
+def _item_name(item: dict) -> str:
+    return str(item.get("name") or item.get("drug_name") or item.get("item_name") or "").strip()
+
+
+def _pick_edit_row(pending: list[StaffAgentMessage], target: str) -> tuple[StaffAgentMessage | None, str]:
+    if not pending:
+        return None, "当前没有待确认的内容，没有改，也没有写入。"
+    if not target:
+        if len(pending) == 1:
+            return pending[0], ""
+        return None, "有多项待确认内容，请说清名称，例如「血常规数量改成 2」。没有改动，也没有写入。"
+    hits = [row for row in pending if _row_matches_target(row, _proposal(row), target)]
+    if len(hits) == 1:
+        return hits[0], ""
+    if not hits:
+        return None, "没有对上要改的项目。没有改动，也没有写入。"
+    return None, "对上了多项待确认内容，请说清名称后再改。没有改动，也没有写入。"
+
+
+def _mutate_qty_or_price(kind: str, payload: dict, mode: str, number: float, target: str) -> str:
+    """改成功返回空字符串。不能改时返回要回复的原因，不改草稿。"""
+    if kind == "vaccine" and mode == "qty":
+        return "疫苗按 1 支出库，数量不能改。可以改单价，或重新说明要开的疫苗。没有写入。"
+    items = [row for row in (payload.get("items") or []) if isinstance(row, dict)]
+    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+    if items:
+        chosen = items
+        if target and not any(target == alias or alias in target for alias in _KIND_ALIAS.get(kind, ())):
+            named = [item for item in items if _item_name(item) and (_item_name(item) in target or target in _item_name(item))]
+            if named:
+                chosen = named
+            elif len(items) > 1:
+                return "这项里有多条项目，请说清名称，例如「血常规数量改成 2」。没有改动，也没有写入。"
+        elif len(items) > 1 and not target:
+            return "这项里有多条项目，请说清名称后再改数量或单价。没有改动，也没有写入。"
+        changed = False
+        for item in chosen:
+            if mode == "qty":
+                if "quantity_num" in item and "quantity" not in item:
+                    item["quantity_num"] = number
+                    changed = True
+                elif "total_qty" in item and "quantity" not in item:
+                    item["total_qty"] = number
+                    item["subtotal"] = round(float(item.get("unit_price") or 0) * number, 2)
+                    changed = True
+                elif "quantity" in item or _item_name(item):
+                    item["quantity"] = number
+                    if item.get("unit_price") not in (None, ""):
+                        item["subtotal"] = round(float(item.get("unit_price") or 0) * number, 2)
+                    changed = True
+            else:
+                if "unit_price" not in item and kind == "prescription":
+                    continue
+                item["unit_price"] = number
+                qty = item.get("quantity", item.get("total_qty", item.get("quantity_num", 1)))
+                try:
+                    item["subtotal"] = round(number * float(qty or 0), 2)
+                except (TypeError, ValueError):
+                    item["subtotal"] = 0
+                changed = True
+        if not changed:
+            if kind == "prescription" and mode == "price":
+                return "处方草稿没有可改的单价。没有改动，也没有写入。"
+            noun = "数量" if mode == "qty" else "单价"
+            return f"这句待确认内容没有可改的{noun}。没有改动，也没有写入。"
+        return ""
+    if mode == "qty" and "quantity" in fields:
+        fields["quantity"] = number
+        return ""
+    if mode == "price" and ("unit_price" in fields or kind in {"vaccine", "deworming"}):
+        fields["unit_price"] = number
+        return ""
+    noun = "数量" if mode == "qty" else "单价"
+    return f"这句待确认内容没有可改的{noun}。没有改动，也没有写入。"
+
+
+def _stage_replacement(db, session, old: StaffAgentMessage, proposal: dict) -> str:
+    kind = old.proposal_kind or proposal.get("kind") or ""
+    line = ready_chat_line(kind, proposal)
+    proposal["summary"] = line
+    proposal["display"] = "chat"
+    old.proposal_status = "dismissed"
+    _add_message(
+        db, session, role="assistant", content=line,
+        proposal_kind=kind, proposal_status="pending", proposal=proposal,
+    )
+    return line
+
+
+def _replace_pending_line(db, session, text: str, old: StaffAgentMessage, proposal: dict) -> str:
+    _add_message(db, session, role="user", content=text)
+    line = _stage_replacement(db, session, old, proposal)
+    _hide_orphan_intros(db, session)
+    db.commit()
+    return line
+
+
+def try_apply_chat_edit(db, ctx: TurnContext, text: str) -> str | None:
+    """数量、单价、病历号在对话里改。对上了就换一句新的待确认说明，不叫模型，也不动其他项。"""
+    parsed = _parse_chat_edit(text)
+    if parsed is None:
+        return None
+    pending = _pending_action_rows(db, ctx.session)
+    if parsed["mode"] == "visit":
+        vid = int(parsed["visit_id"])
+        open_ids = {row.id for row in ctx.opens}
+        targets = []
+        for row in pending:
+            payload = _proposal(row)
+            choice_ids = {
+                int(choice.get("id")) for choice in (payload.get("choices") or [])
+                if isinstance(choice, dict) and choice.get("id")
+            }
+            kind = row.proposal_kind or ""
+            if choice_ids and vid in choice_ids:
+                targets.append(row)
+            elif not choice_ids and kind in _VISIT_KINDS and vid in open_ids:
+                targets.append(row)
+        if not targets:
+            reply = "没有待确认内容需要改挂这份病历。没有改动，也没有写入。"
+            _record_plain_exchange(db, ctx.session, text, reply)
+            return reply
+        prepared = []
+        for old in targets:
+            proposal = json.loads(json.dumps(_proposal(old), ensure_ascii=False))
+            proposal["visit_id"] = vid
+            try:
+                quote = quote_proposal(
+                    db, ctx, old.proposal_kind or "", proposal.get("fields") or {},
+                    proposal.get("items") or [], proposal, vid,
+                )
+                _apply_quote(proposal, quote)
+            except AgentDraftError as exc:
+                reply = f"{exc.message}。没有改动，也没有写入。"
+                _record_plain_exchange(db, ctx.session, text, reply)
+                return reply
+            prepared.append((old, proposal))
+        _add_message(db, ctx.session, role="user", content=text)
+        lines = [_stage_replacement(db, ctx.session, old, proposal) for old, proposal in prepared]
+        _hide_orphan_intros(db, ctx.session)
+        db.commit()
+        return "\n".join(lines)
+    row, problem = _pick_edit_row(pending, parsed.get("target") or "")
+    if problem:
+        _record_plain_exchange(db, ctx.session, text, problem)
+        return problem
+    proposal = json.loads(json.dumps(_proposal(row), ensure_ascii=False))
+    try:
+        number = _positive_float(
+            parsed["number"],
+            "数量" if parsed["mode"] == "qty" else "单价",
+            10000 if parsed["mode"] == "qty" else 1000000,
+        )
+    except AgentDraftError as exc:
+        reply = f"{exc.message}。没有改动，也没有写入。"
+        _record_plain_exchange(db, ctx.session, text, reply)
+        return reply
+    blocked = _mutate_qty_or_price(
+        row.proposal_kind or "", proposal, parsed["mode"], number, parsed.get("target") or "",
+    )
+    if blocked:
+        _record_plain_exchange(db, ctx.session, text, blocked)
+        return blocked
+    try:
+        quote = quote_proposal(
+            db, ctx, row.proposal_kind or "", proposal.get("fields") or {},
+            proposal.get("items") or [], proposal, int(proposal.get("visit_id") or 0),
+        )
+        _apply_quote(proposal, quote)
+    except AgentDraftError as exc:
+        reply = f"{exc.message}。没有改动，也没有写入。"
+        _record_plain_exchange(db, ctx.session, text, reply)
+        return reply
+    return _replace_pending_line(db, ctx.session, text, row, proposal)
 
 
 def lock_customer(db, session, customer: Customer, pet: Pet | None, actor: str, opens: list[Visit], chosen_visit: Visit | None) -> None:
@@ -2333,13 +3061,19 @@ def record_lookup(db, session, text: str, reply: str, candidates: list[dict]) ->
 
 
 def record_turn(db, session, text: str, reply: str, proposals: list[dict]) -> None:
+    kept = settle_visible_drafts(db, session, text, proposals)
     _add_message(db, session, role="user", content=text)
     _add_message(db, session, role="assistant", content=reply)
-    for proposal in proposals:
+    for proposal in kept:
+        kind = proposal.get("kind") or ""
+        line = ready_chat_line(kind, proposal)
+        proposal["summary"] = line
+        proposal["display"] = "chat"
         _add_message(
-            db, session, role="assistant", content="",
-            proposal_kind=proposal["kind"], proposal_status="pending", proposal=proposal,
+            db, session, role="assistant", content=line,
+            proposal_kind=kind, proposal_status="pending", proposal=proposal,
         )
+    _hide_orphan_intros(db, session)
     db.commit()
 
 
@@ -2353,7 +3087,7 @@ def record_confirmation_refusal(db, session, text: str) -> None:
     _add_message(db, session, role="user", content=text)
     _add_message(
         db, session, role="assistant",
-        content="对话里回复确认不会锁定客户，也不会写入单据。请点页面上的核对按钮。",
+        content=CONFIRM_REFUSAL,
     )
     db.commit()
 
@@ -2396,6 +3130,13 @@ def _public_proposal(row: StaffAgentMessage) -> dict[str, Any] | None:
         "create_new": bool(payload.get("create_new")),
         "result_id": row.result_ref_id,
     }
+    status = proposal["status"]
+    if status == "confirmed":
+        proposal["display"] = "compact"
+        proposal["summary"] = confirmed_summary(row.proposal_kind, payload)
+    else:
+        proposal["display"] = "chat"
+        proposal["summary"] = ready_chat_line(row.proposal_kind, payload)
     return proposal
 
 
@@ -2471,7 +3212,7 @@ def build_state(db, session, user, *, llm_configured: bool, speech_configured: b
         "notice": notice,
         "focus": focus,
         "identity": identity,
-        "hint": "锁定客户后直接说要办的事。病历、处方、检查、麻醉、美容、商品、疫苗、驱虫、预约会各自给出草稿，点确认才写入。同一句话里能办的都会分开列出。",
+        "hint": "锁定客户后直接说要办的事。能办的会在对话里写明项目、数量和价格，点确认才写入。对话里回复确认不会保存。改数量或单价直接说。",
         "messages": [public_message(row) for row in visible],
     }
 
@@ -2479,6 +3220,8 @@ def build_state(db, session, user, *, llm_configured: bool, speech_configured: b
 def _message_for_confirm(db, session, message_id: int) -> tuple[StaffAgentMessage, dict]:
     row = db.get(StaffAgentMessage, message_id)
     if row is None or row.session_id != session.id or not row.proposal_kind or _is_lookup_kind(row.proposal_kind):
+        raise AgentDraftError("找不到这份待确认草稿", 404)
+    if row.proposal_kind == "thread_note" or (row.proposal_status or "") == "retired":
         raise AgentDraftError("找不到这份待确认草稿", 404)
     if row.proposal_status == "dismissed":
         raise AgentDraftError("这份草稿已经放弃", 400)
@@ -2503,7 +3246,7 @@ def _pick_visit(ctx: TurnContext, proposal: dict, requested_id: int) -> tuple[st
         return "use", opens[0]
     if not opens:
         return "none", None
-    raise AgentDraftError("该宠物有多份未结束病历，请先在草稿里点选一份", 400)
+    raise AgentDraftError("该宠物有多份未结束病历，请先回复病历号再点确认", 400)
 
 
 def _edited_fields(proposal: dict, incoming: dict) -> dict:
@@ -2733,7 +3476,7 @@ def _exam_visit_phrase(ctx: TurnContext, requested_visit: int, fallback: str = "
         return "没有可挂的未结束病历"
     if fallback:
         return fallback
-    return "请先点选未结束病历。未点选不会写入，也不会新建病历"
+    return "请先回复病历号。未说明不会写入，也不会新建病历"
 
 
 def quote_exam(db: Session, ctx: TurnContext, items: list[dict], requested_visit: int = 0, fallback: str = "") -> dict[str, Any]:
@@ -2861,6 +3604,10 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
     if handler is None:
         raise AgentDraftError("这一种单据这一期还不能确认写入", 400)
     result = handler(db, ctx, proposal, fields, items, requested_visit)
+    summary = confirmed_summary(kind, proposal)
+    proposal["summary"] = summary
+    proposal["display"] = "compact"
+    row.content = summary
     row.proposal_status = "confirmed"
     row.result_ref_id = result.get("result_id")
     row.proposal_json = json.dumps(proposal, ensure_ascii=False)
@@ -3018,7 +3765,7 @@ def _confirm_anesthesia_order(db, ctx, proposal, fields, items, requested_visit)
 def _confirm_monitor(db, ctx, proposal, fields, items, requested_visit) -> dict:
     mode, visit = _pick_visit(ctx, {**proposal, "create_new": False}, requested_visit)
     if mode != "use" or visit is None:
-        raise AgentDraftError("麻醉监护必须挂在一份未结束病历上。请先确认新建病历，或点选已有病历。")
+        raise AgentDraftError("麻醉监护必须挂在一份未结束病历上。请先回复病历号，或先确认新建病历。")
     from app.main import _staff_start_anesthesia_monitor
     payload = {
         "procedure": _plain(fields.get("procedure"), 200),
@@ -3207,7 +3954,7 @@ def _confirm_exam(db, ctx, proposal, fields, items, requested_visit) -> dict:
         raise AgentDraftError("请至少保留一项检查")
     mode, visit = _pick_visit(ctx, {**proposal, "create_new": False}, requested_visit)
     if mode != "use" or visit is None or (visit.status or "") == "closed":
-        raise AgentDraftError("检查单必须挂在一份未结束病历上。请先点选，或先确认新建病历。不会自动新建病历。")
+        raise AgentDraftError("检查单必须挂在一份未结束病历上。请先回复病历号，或先确认新建病历。不会自动新建病历。")
     if visit.pet_id != ctx.pet.id or visit.customer_id != ctx.customer.id:
         raise AgentDraftError("这份病历不属于当前锁定的客户和宠物")
     rows = []
@@ -3278,6 +4025,9 @@ def dismiss_proposal(db, session, message_id: int) -> None:
         raise AgentDraftError("找不到这份草稿", 404)
     if row.proposal_status == "confirmed":
         raise AgentDraftError("这份草稿已经确认，不能放弃", 400)
+    if (row.proposal_status or "") == "retired" or row.proposal_kind == "thread_note":
+        raise AgentDraftError("找不到这份草稿", 404)
     row.proposal_status = "dismissed"
+    _hide_orphan_intros(db, session)
     _touch(session)
     db.commit()

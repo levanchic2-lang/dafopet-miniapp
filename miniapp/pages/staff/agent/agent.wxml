@@ -36,11 +36,6 @@
 
     <view class="thread">
       <block wx:for="{{messages}}" wx:key="id" wx:for-index="messageIndex">
-        <view wx:if="{{item.content}}" class="bubble {{item.role === 'user' ? 'user' : ''}}">
-          <view class="bubble-meta">{{item.role === 'user' ? '我' : '助手'}} · {{item.created_at}}</view>
-          <text>{{item.content}}</text>
-        </view>
-
         <view wx:if="{{item.proposal && item.proposal.kind === 'lookup' && !locked && item.proposal.status !== 'retired'}}" class="draft-card">
           <view class="draft-head"><text>请点选客户</text><text>未锁定</text></view>
           <view wx:for="{{item.proposal.candidates}}" wx:for-item="candidate" wx:key="customer_id" class="candidate">
@@ -52,33 +47,27 @@
           </view>
         </view>
 
-        <view wx:if="{{item.proposal && item.proposal.kind !== 'lookup' && item.proposal.kind !== 'lookup_context'}}" class="draft-card">
-          <view class="draft-head"><text>{{item.proposal.title}}</text><text>{{item.proposal.status === 'confirmed' ? '已写入' : item.proposal.status === 'dismissed' ? '已放弃' : '待核对'}}</text></view>
-          <view wx:if="{{item.proposal.effect}}" class="effect">{{item.proposal.effect}}</view>
-          <view wx:if="{{item.proposal.choices && item.proposal.choices.length}}" class="choices">
-            <view class="draft-label">点选未结束病历</view>
-            <button wx:for="{{item.proposal.choices}}" wx:for-item="choice" wx:key="id" class="choice {{item.form.visit_id === choice.id ? 'on' : ''}}" data-index="{{messageIndex}}" data-visit="{{choice.id}}" bindtap="chooseVisit" disabled="{{item.proposal.status !== 'pending'}}">{{choice.label}}</button>
+        <view wx:elif="{{item.proposal && item.proposal.status === 'confirmed'}}" class="compact-record" data-id="{{item.id}}" bindtap="toggleCompact">
+          <text class="compact-summary">{{item.proposal.summary}}</text>
+          <text class="compact-toggle">{{item.expanded ? '收起' : '详情'}}</text>
+          <text wx:if="{{item.expanded}}" class="compact-detail">{{item.proposal.effect}}</text>
+        </view>
+
+        <view wx:elif="{{item.proposal && item.proposal.status === 'pending'}}" class="bubble ready-bubble">
+          <view class="bubble-meta">助手 · {{item.created_at}}</view>
+          <text>{{item.content || item.proposal.summary}}</text>
+          <view class="ready-actions">
+            <button class="ready-confirm" data-index="{{messageIndex}}" bindtap="confirmProposal" disabled="{{busy}}">确认</button>
+            <button class="ready-dismiss" data-index="{{messageIndex}}" bindtap="dismissProposal" disabled="{{busy}}">不采用</button>
           </view>
-          <view wx:for="{{item.fieldRows}}" wx:for-item="spec" wx:for-index="rowIndex" wx:key="key" class="draft-field">
-            <view class="draft-label">{{spec.label}}</view>
-            <view wx:if="{{spec.readonly}}" class="readonly">{{spec.value}}</view>
-            <textarea wx:else data-index="{{messageIndex}}" data-row-index="{{rowIndex}}" data-field="{{spec.key}}" value="{{spec.value}}" bindinput="onField" disabled="{{item.proposal.status !== 'pending'}}" auto-height maxlength="12000"/>
-          </view>
-          <view wx:for="{{item.itemRows}}" wx:for-item="line" wx:for-index="lineIndex" wx:key="lineIndex" class="drug-card">
-            <view class="drug-title">项目 {{lineIndex + 1}}</view>
-            <view wx:for="{{line.cells}}" wx:for-item="spec" wx:for-index="cellIndex" wx:key="key" class="draft-field">
-              <view class="draft-label">{{spec.label}}</view>
-              <view wx:if="{{spec.readonly}}" class="readonly">{{spec.value}}</view>
-              <input wx:else data-index="{{messageIndex}}" data-item-index="{{lineIndex}}" data-cell-index="{{cellIndex}}" data-field="{{spec.key}}" value="{{spec.value}}" bindinput="onItemField" disabled="{{item.proposal.status !== 'pending'}}"/>
-            </view>
-          </view>
-          <block wx:if="{{item.proposal.status === 'pending'}}">
-            <button class="confirm-button" data-index="{{messageIndex}}" bindtap="confirmProposal" loading="{{busy}}" disabled="{{busy}}">{{item.proposal.confirm_label || '确认'}}</button>
-            <button class="dismiss-button" data-index="{{messageIndex}}" bindtap="dismissProposal" disabled="{{busy}}">先不采用</button>
-          </block>
+        </view>
+
+        <view wx:elif="{{item.content}}" class="bubble {{item.role === 'user' ? 'user' : ''}}">
+          <view class="bubble-meta">{{item.role === 'user' ? '我' : '助手'}} · {{item.created_at}}</view>
+          <text>{{item.content}}</text>
         </view>
       </block>
-      <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要写的病历、处方、检查、麻醉、美容、商品、疫苗、驱虫、预约。认成哪一种，就给出草稿，点确认才写入。同一句话里能办的会分开列出。</view>
+      <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要办的病历、处方、检查、麻醉、美容、商品、疫苗、驱虫、预约。能办的会在对话里写明，点确认才写入。要改数量或单价，直接说。</view>
       <view class="thread-end"></view>
     </view>
   </block>

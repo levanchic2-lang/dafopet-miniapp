@@ -28,6 +28,17 @@
 .bubble-meta{margin-bottom:8rpx;color:#8a8a8a;font-size:18rpx;letter-spacing:1rpx}
 .bubble.user .bubble-meta{color:#bdbdb9}
 .draft-card{margin:8rpx 0 22rpx;background:#fff;border:1rpx solid #171717}
+.ready-bubble{margin-bottom:16rpx}
+.ready-actions{display:flex;gap:12rpx;margin-top:14rpx}
+.ready-confirm,.ready-dismiss{flex:1;width:auto;height:64rpx;margin:0;padding:0;border-radius:0;font-size:22rpx;font-weight:700;line-height:64rpx}
+.ready-confirm{border:0;background:#171717;color:#fff}
+.ready-dismiss{border:1rpx solid #171717;background:#fff;color:#171717}
+.ready-confirm::after,.ready-dismiss::after{border:0}
+.ready-confirm[disabled],.ready-dismiss[disabled]{color:#b6b6b1;border-color:#d8d8d4;background:#f6f6f4}
+.compact-record{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8rpx;margin:8rpx 0 14rpx;padding:14rpx 18rpx;background:#fff;border:1rpx solid #d8d8d4}
+.compact-summary{flex:1;font-size:23rpx;line-height:1.4}
+.compact-toggle{color:#66625d;font-size:20rpx}
+.compact-detail{flex:0 0 100%;color:#355849;font-size:21rpx;line-height:1.55;white-space:pre-wrap}
 .draft-head{display:flex;justify-content:space-between;padding:18rpx 20rpx;border-bottom:1rpx solid #dedbd4;font-size:21rpx;font-weight:700}
 .draft-field{padding:18rpx 20rpx;border-bottom:1rpx solid #dedbd4}
 .draft-label{margin-bottom:8rpx;color:#1d4d3a;font-size:20rpx;font-weight:700;letter-spacing:2rpx}
