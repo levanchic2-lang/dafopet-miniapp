@@ -1136,8 +1136,19 @@
             <td><b>{{ cp.name }}</b><div class="uk-mute" style="font-size:9pt;">{{ cp.pet.name if cp.pet else '购卡时未指定宠物' }} · {{ (cp.product.store if cp.product and cp.product.store else '') or (cp.store or '目录未限定门店') }}</div>
             {% if cp.components %}
             <div class="uk-mute" style="font-size:9pt;">
-              {% for part in cp.components %}{{ part.item_name }} 剩 {{ (part.quantity or 0) - (part.used_count or 0) }} / {{ part.quantity }} · ¥{{ '%.2f'|format((part.amount_cents or 0) / 100) }}{% if not loop.last %}；{% endif %}{% endfor %}
+              {% for part in cp.components %}{{ part.item_name }} 剩 {{ (part.quantity or 0) - (part.used_count or 0) }} / {{ part.quantity }}{% if part.role == 'gift' %}（赠品，不退）{% endif %}{% if not loop.last %}；{% endif %}{% endfor %}
             </div>
+            {% endif %}
+            {% if cp.status == 'active' and refund_previews.get(cp.id) %}
+            {% set preview = refund_previews[cp.id] %}
+            <div class="uk-mute" style="font-size:9pt;">
+              {% if preview['basis'] == 'primary' %}剩余可退 ¥{{ '%.2f'|format(preview['amount']) }} · 主品目未用 {{ preview['primary_remaining'] }} 次{% if preview['gift_total'] %} · 赠品不计入{% endif %}
+              {% elif preview['basis'] == 'gift_only' %}剩余可退 ¥{{ '%.2f'|format(preview['amount']) }} · 赠品不退
+              {% else %}剩余可退 ¥{{ '%.2f'|format(preview['amount']) }} · 剩余 {{ preview['primary_remaining'] }} 次{% endif %}
+            </div>
+            {% if (cp.used_count or 0) > 0 %}
+            <div class="uk-mute" style="font-size:9pt;">不要整单退已用套餐抵扣的收费单，否则次数会加回。未打的预约请另外取消。</div>
+            {% endif %}
             {% endif %}
           </td>
             <td class="uk-mute">{{ package_category_zh.get(cp.category, cp.category) }}</td>
@@ -1153,13 +1164,24 @@
               {% else %}<span class="uk-pill mute">{{ cp.status }}</span>{% endif %}
             </td>
             <td>
+              {% if request.session.get('admin_role') == 'superadmin' and cp.status == 'active' and refund_previews.get(cp.id) %}
+              <form method="post" action="/admin/customer-packages/{{ cp.id }}/refund" style="display:inline;" onsubmit='return confirm({{ refund_previews[cp.id]["confirm"]|tojson }});'>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="note" value="客户退款">
+                <input type="hidden" name="return_to" value="/admin/customers/{{ cust.id }}?tab=packages">
+                <button type="submit" class="uk-btn danger sm">退款到钱包</button>
+              </form>
+              {% endif %}
               {% if request.session.get('admin_role') == 'superadmin' and cp.status == 'active' and (cp.used_count or 0) == 0 %}
-              <form method="post" action="/admin/customer-packages/{{ cp.id }}/cancel" style="display:inline;" onsubmit="return confirm('确认撤销这份套餐？撤销后客户不能再核销，记录仍会保留。')">
+              <form method="post" action="/admin/customer-packages/{{ cp.id }}/cancel" style="display:inline;" onsubmit="return confirm('确认撤销这份套餐？撤销不退费，只是作废这张卡。已核销的不能在这里撤销，请走退款。撤销后客户不能再核销，记录仍会保留。')">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="reason" value="价格或录入错误">
                 <input type="hidden" name="return_to" value="/admin/customers/{{ cust.id }}?tab=packages">
                 <button type="submit" class="uk-btn danger sm">撤销</button>
               </form>
+              <div class="uk-mute" style="font-size:8.5pt;margin-top:4px;">撤销不退费。已核销请走退款。</div>
+              {% elif request.session.get('admin_role') == 'superadmin' and cp.status == 'active' %}
+              <div class="uk-mute" style="font-size:8.5pt;margin-top:4px;">已核销不能撤销。撤销不退费，请用退款。</div>
               {% endif %}
             </td>
           </tr>
