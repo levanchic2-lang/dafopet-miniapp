@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Annotated, Optional
 from urllib.parse import quote
 
+from app.services.staff_labels import display_label, label_from
 from app.time_utils import beijing_now, beijing_today, format_beijing, to_beijing
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -8249,7 +8250,7 @@ def _staff_followup_payload(db: Session, fu: FollowUp) -> dict:
         "id": fu.id,
         "planned_date": fu.planned_date or "",
         "status": fu.status or "pending",
-        "status_label": status_zh.get(fu.status or "pending", fu.status or "待处理"),
+        "status_label": label_from(status_zh, fu.status or "pending", blank="待处理", unknown="未标明"),
         "kind": kind,
         "kind_label": kind_label,
         "title": fu.round_name or fu.template_name or kind_label,
@@ -9049,13 +9050,11 @@ def _staff_store_query(query, model, store: str):
 
 
 def _staff_pet_payload(pet: Pet) -> dict:
-    species_zh = {"cat": "猫", "dog": "犬", "other": "其他"}
-    gender_zh = {"male": "公", "female": "母", "unknown": "未知"}
     return {
         "id": pet.id, "name": pet.name or "未命名", "species": pet.species or "",
-        "species_label": species_zh.get(pet.species or "", pet.species or "未填写"),
+        "species_label": display_label("species", pet.species, blank="未填写", unknown="未标明"),
         "breed": pet.breed or "", "gender": pet.gender or "unknown",
-        "gender_label": gender_zh.get(pet.gender or "unknown", pet.gender or "未知"),
+        "gender_label": display_label("gender", pet.gender or "unknown", blank="未知", unknown="未标明"),
         "birthday": pet.birthday_estimate or "", "is_neutered": bool(pet.is_neutered),
         "color_pattern": pet.color_pattern or "", "microchip_id": pet.microchip_id or "",
         "medical_record_no": pet.medical_record_no or "", "life_status": pet.life_status or "alive",
@@ -9128,7 +9127,12 @@ async def api_staff_miniapp_customer_detail(
         },
         "invoices": invoice_rows,
         "wallet_transactions": [{
-            "id": t.id, "type": t.type or "", "amount": round(float(t.amount or 0), 2),
+            "id": t.id, "type": t.type or "",
+            "type_label": label_from(
+                {"recharge": "充值", "consume": "消费", "refund": "退款", "adjust": "余额调整"},
+                t.type, blank="未填写", unknown="未标明",
+            ),
+            "amount": round(float(t.amount or 0), 2),
             "balance_after": round(float(t.balance_after or 0), 2), "note": t.note or "",
             "status": t.status or "active", "ref_no": t.ref_no or "",
             "created_at": format_beijing(t.created_at) if t.created_at else "",
@@ -9138,18 +9142,36 @@ async def api_staff_miniapp_customer_detail(
             "used": int(p.used_count or 0), "total": int(p.total_uses or 0),
             "remaining": max(0, int(p.total_uses or 0) - int(p.used_count or 0)),
             "expires_at": p.expires_at or "长期有效", "status": p.status or "",
+            "status_label": label_from(
+                {"active": "使用中", "exhausted": "已用完", "expired": "已过期", "refunded": "已退款"},
+                p.status, blank="未标明", unknown="未标明",
+            ),
         } for p in packages],
         "deposits": [{
-            "id": d.id, "category": d.category or "other", "pet_name": pet_names.get(d.pet_id or 0, ""),
+            "id": d.id, "category": d.category or "other",
+            "category_label": label_from(
+                {"surgery": "手术押金", "boarding": "寄养押金", "beauty": "美容押金", "other": "其他押金"},
+                d.category or "other", blank="押金", unknown="押金",
+            ),
+            "pet_name": pet_names.get(d.pet_id or 0, ""),
             "amount": round(float(d.amount or 0), 2),
             "available": round(max(0.0, float(d.amount or 0) - float(d.applied_amount or 0) - float(d.refunded_amount or 0)), 2),
-            "status": d.status or "", "note": d.note or "",
+            "status": d.status or "",
+            "status_label": label_from(
+                {"held": "可用", "applied": "已抵扣", "partial_refund": "部分退款", "refunded": "已退款", "cancelled": "已取消"},
+                d.status, blank="未标明", unknown="未标明",
+            ),
+            "note": d.note or "",
         } for d in deposits],
         "coupons": [{
             "id": c.id, "title": c.title or "优惠券", "kind": c.kind or "cash",
             "face_value": round(float(c.face_value or 0), 2),
             "discount_pct": round(float(c.discount_pct or 0), 2),
             "expires_at": c.expires_at or "长期有效", "status": c.status or "",
+            "status_label": label_from(
+                {"issued": "可使用", "used": "已使用", "cancelled": "已取消", "expired": "已过期"},
+                c.status, blank="未标明", unknown="未标明",
+            ),
         } for c in coupons],
     }
 
@@ -9247,7 +9269,10 @@ async def api_staff_miniapp_pet_detail(
         prescription_rows.append({
             "id": row.id, "date": row.prescribed_date or "", "vet_name": row.vet_name or "",
             "status": row.status or "",
-            "status_label": {"draft": "草稿", "issued": "已开具", "dispensed": "已配齐", "voided": "已作废"}.get(row.status or "", row.status or ""),
+            "status_label": label_from(
+                {"draft": "草稿", "issued": "已开具", "dispensed": "已配齐", "voided": "已作废"},
+                row.status, blank="", unknown="未标明",
+            ),
             "notes": (row.notes or "").strip(),
             "items": item_rows,
         })
@@ -9310,6 +9335,7 @@ async def api_staff_miniapp_pet_detail(
         "summary": {"visits": len(visits), "reports": len(reports), "vaccinations": len(vaccines), "dewormings": len(dewormings), "groomings": len(groomings)},
         "visits": [{
             "id": v.id, "date": v.visit_date or "", "type": v.visit_type or "outpatient",
+            "type_label": display_label("visit_type", v.visit_type or "outpatient"),
             "chief_complaint": v.chief_complaint or "", "physical_exam": v.physical_exam or "",
             "diagnosis": v.diagnosis or "", "treatment_plan": v.treatment_plan or "",
             "notes": v.notes or "", "vet_name": v.vet_name or "", "status": v.status or "open",
@@ -10790,10 +10816,10 @@ def _staff_appointment_payload(row: Appointment, pet: Pet | None = None) -> dict
         "duration": max(10, int(row.duration_minutes or 30)),
         "category": row.category or "other",
         "is_beauty": (row.category or "") in _BEAUTY_TRACK,
-        "category_label": _APPOINTMENT_CATEGORY_LABELS.get(row.category, row.category or "其他"),
+        "category_label": label_from(_APPOINTMENT_CATEGORY_LABELS, row.category, blank="其他", unknown="未标明"),
         "color": category_colors.get(row.category or "", "gray"),
         "status": row.status or "",
-        "status_label": _APPOINTMENT_STATUS_LABELS.get(row.status, row.status or ""),
+        "status_label": label_from(_APPOINTMENT_STATUS_LABELS, row.status, blank="未标明", unknown="未标明"),
         "service_name": row.service_name or "未填写项目",
         "customer_name": row.customer_name or "未填写客户",
         "phone": row.phone or "",

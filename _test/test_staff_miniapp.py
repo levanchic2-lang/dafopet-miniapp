@@ -631,6 +631,9 @@ try:
         pet_detail = client.get(f"/api/staff-miniapp/pets/{own_pet_id}", headers=headers)
         assert pet_detail.status_code == 200, pet_detail.text
         assert pet_detail.json()["visits"][0]["diagnosis"] == "上呼吸道感染"
+        assert pet_detail.json()["visits"][0]["type_label"] == "门诊"
+        assert pet_detail.json()["pet"]["species_label"] == "犬"
+        assert pet_detail.json()["pet"]["gender_label"] == "未知"
         assert pet_detail.json()["reports"][0]["label"] == "血常规"
         assert pet_detail.json()["vaccinations"][0]["name"] == "狂犬疫苗"
         assert pet_detail.json()["dewormings"][0]["name"] == "驱虫药"

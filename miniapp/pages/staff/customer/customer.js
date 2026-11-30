@@ -1,4 +1,5 @@
 const { staffGet, staffPost } = require("../../../utils/api");
+const { preferLabel } = require("../../../utils/staff-text");
 
 const depositLabels = { surgery: "手术押金", boarding: "寄养押金", beauty: "美容押金", other: "其他押金" };
 const statusLabels = { active: "使用中", exhausted: "已用完", expired: "已过期", refunded: "已退款", held: "可用", applied: "已抵扣", partial_refund: "部分退款", issued: "可使用", used: "已使用", cancelled: "已取消" };
@@ -12,10 +13,19 @@ Page({
     this.setData({ loading: true, error: "" });
     try {
       const result = await staffGet("/api/staff-miniapp/customers/" + this.data.id);
-      const packages = (result.packages || []).map(x => Object.assign({}, x, { status_label: statusLabels[x.status] || x.status }));
-      const deposits = (result.deposits || []).map(x => Object.assign({}, x, { category_label: depositLabels[x.category] || "押金", status_label: statusLabels[x.status] || x.status }));
-      const coupons = (result.coupons || []).map(x => Object.assign({}, x, { status_label: statusLabels[x.status] || x.status, value_label: x.kind === "discount" ? Math.round(x.discount_pct * 10) + "折" : "¥" + x.face_value.toFixed(2) }));
-      const walletTransactions = (result.wallet_transactions || []).map(x => Object.assign({}, x, { type_label: txLabels[x.type] || x.type, amount_label: (x.amount > 0 ? "+" : "") + x.amount.toFixed(2) }));
+      const packages = (result.packages || []).map(x => Object.assign({}, x, { status_label: preferLabel(x.status_label, x.status, statusLabels, "未标明") }));
+      const deposits = (result.deposits || []).map(x => Object.assign({}, x, {
+        category_label: preferLabel(x.category_label, x.category, depositLabels, "押金"),
+        status_label: preferLabel(x.status_label, x.status, statusLabels, "未标明")
+      }));
+      const coupons = (result.coupons || []).map(x => Object.assign({}, x, {
+        status_label: preferLabel(x.status_label, x.status, statusLabels, "未标明"),
+        value_label: x.kind === "discount" ? Math.round(x.discount_pct * 10) + "折" : "¥" + x.face_value.toFixed(2)
+      }));
+      const walletTransactions = (result.wallet_transactions || []).map(x => Object.assign({}, x, {
+        type_label: preferLabel(x.type_label, x.type, txLabels, "未标明"),
+        amount_label: (x.amount > 0 ? "+" : "") + x.amount.toFixed(2)
+      }));
       this.setData({ customer: result.customer || {}, summary: result.summary || {}, invoices: result.invoices || [], packages, deposits, coupons, walletTransactions });
       wx.setNavigationBarTitle({ title: (result.customer && result.customer.name) || "客户档案" });
     } catch (e) {

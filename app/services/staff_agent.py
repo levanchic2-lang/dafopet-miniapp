@@ -33,6 +33,12 @@ from app.models import (
     StaffAgentSession,
     Visit,
 )
+from app.services.staff_labels import (
+    display_label,
+    parse_code,
+    present_card_fields,
+    vaccine_type_from_name,
+)
 from app.time_utils import beijing_now, beijing_today, format_beijing
 
 
@@ -47,18 +53,6 @@ VISIT_TEXT_FIELDS = (
     "follow_up_note",
 )
 VISIT_FIELDS = VISIT_TEXT_FIELDS + ("follow_up_at", "vet_name", "visit_type", "visit_date")
-_VISIT_TYPE_MAP = {
-    "outpatient": "outpatient", "门诊": "outpatient",
-    "followup": "followup", "复诊": "followup", "回访": "followup",
-    "postop": "postop", "术后": "postop",
-    "vaccine": "vaccine", "疫苗": "vaccine",
-    "surgery_consult": "surgery_consult", "手术咨询": "surgery_consult",
-    "other": "other", "其他": "other",
-}
-_VISIT_TYPE_ZH = {
-    "outpatient": "门诊", "followup": "复诊", "postop": "术后",
-    "vaccine": "疫苗", "surgery_consult": "手术咨询", "other": "其他",
-}
 _CHART_KINDS = {"visit_chart", "prescription"}
 _DEFERRED = {
     "followup": "随访必须先选定模板，这一期请仍在随访页安排。",
@@ -100,9 +94,12 @@ _FILLER = {
     "查找", "查询", "找一下", "一下", "这个", "那个", "一只", "的", "是", "有", "吗",
     "给我", "看看", "查一下", "找", "查",
 }
-_SPECIES_ZH = {"cat": "猫", "dog": "犬", "other": "其他"}
-_GENDER_ZH = {"male": "公", "female": "母", "unknown": "未知"}
-_STATUS_ZH = {"open": "进行中", "closed": "已结束"}
+def _species_label(value: str) -> str:
+    return display_label("species", value, blank="", unknown="未标明")
+
+
+def _gender_label(value: str) -> str:
+    return display_label("gender", value, blank="", unknown="未标明")
 
 STAFF_AGENT_SYSTEM = """你是宠物医院员工小程序里的对话助手。员工已经锁定了一位客户，有时也锁定了一只宠物。你只整理草稿，任何单据都还没有写入。
 
@@ -421,7 +418,7 @@ def search_customers(db: Session, store: str, text: str) -> list[dict[str, Any]]
             pets.append({
                 "id": pet.id,
                 "name": pet.name or "未命名",
-                "species": _SPECIES_ZH.get(pet.species or "", pet.species or ""),
+                "species": _species_label(pet.species or ""),
                 "breed": pet.breed or "",
             })
         cards.append({
@@ -569,9 +566,10 @@ def prepare_visit_chart(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[
             fields[field] = str(getattr(current, field) or "")
         else:
             fields[field] = ""
-    visit_type = _VISIT_TYPE_MAP.get(_plain(raw.get("visit_type"), 40), "")
+    spoken_type = _plain(raw.get("visit_type"), 40)
+    visit_type = parse_code("visit_type", spoken_type) if spoken_type else ""
     if not visit_type:
-        visit_type = (current.visit_type if current else "") or "outpatient"
+        visit_type = parse_code("visit_type", (current.visit_type if current else "") or "") or "outpatient"
     visit_date = _plain(raw.get("visit_date"), 20) or (current.visit_date if current else "") or beijing_today().isoformat()
     vet_name = _plain(raw.get("vet_name"), 80) or (current.vet_name if current else "") or ctx.actor
     follow_at = _plain(raw.get("follow_up_at"), 20)
@@ -845,13 +843,7 @@ def prepare_sales(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
 
 
 _VACCINE_TYPES = {"rabies", "combo_3", "combo_6", "canine_8", "other"}
-_VACCINE_WORDS = {
-    "狂犬": "rabies", "三联": "combo_3", "六联": "combo_6", "八联": "canine_8",
-    "rabies": "rabies", "combo_3": "combo_3", "combo_6": "combo_6",
-    "canine_8": "canine_8", "other": "other",
-}
 _DEWORM_TYPES = {"external", "internal", "combo"}
-_DEWORM_WORDS = {"体外": "external", "体内": "internal", "体内外": "combo", "external": "external", "internal": "internal", "combo": "combo"}
 
 
 def _pick_vet(ctx: TurnContext, raw_name: str, warnings: list[str]) -> str:
@@ -874,12 +866,10 @@ def prepare_vaccine(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]
         return None, warnings + (["没有唯一匹配到当前门店的疫苗，未生成草稿。"] if name else [])
     if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
         return None, [f"「{matched.name}」按管控药处理，对话不开疫苗。"]
-    vaccine_type = _VACCINE_WORDS.get(_plain(raw.get("vaccine_type"), 40), "")
+    spoken_type = _plain(raw.get("vaccine_type"), 40)
+    vaccine_type = parse_code("vaccine_type", spoken_type) if spoken_type else ""
     if not vaccine_type:
-        for word, code in _VACCINE_WORDS.items():
-            if word and word in (matched.name or ""):
-                vaccine_type = code
-                break
+        vaccine_type = vaccine_type_from_name(matched.name or "")
     if vaccine_type not in _VACCINE_TYPES:
         vaccine_type = "other"
     price = _nonnegative_float(matched.sell_price if raw.get("unit_price") in (None, "") else raw.get("unit_price"))
@@ -918,7 +908,8 @@ def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[st
         return None, warnings + (["没有唯一匹配到当前门店的驱虫药，未生成草稿。"] if name else [])
     if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
         return None, [f"「{matched.name}」按管控药处理，对话不开驱虫。"]
-    deworm_type = _DEWORM_WORDS.get(_plain(raw.get("deworm_type"), 40), "external")
+    spoken_type = _plain(raw.get("deworm_type"), 40)
+    deworm_type = parse_code("deworm_type", spoken_type) if spoken_type else "external"
     if deworm_type not in _DEWORM_TYPES:
         deworm_type = "external"
     qty = _positive_float(raw.get("quantity") or 1, "驱虫数量", 10000)
@@ -962,10 +953,6 @@ _SERVICE_ALIASES = {
     "软组织": "软组织手术",
     "眼科": "眼科手术",
     "神经外科": "神经外科手术",
-}
-_APPT_CATEGORY_ZH = {
-    "washcare": "洗护", "grooming": "造型", "beauty": "美容",
-    "outpatient": "门诊", "surgery": "手术", "tnr": "TNR",
 }
 _CN_DIGIT = {
     "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -1297,7 +1284,7 @@ def _resolve_appointment_parts(ctx: TurnContext, raw: dict) -> tuple[dict | None
             duration = matched["duration"]
     return {
         "category": matched["category"],
-        "category_label": _APPT_CATEGORY_ZH.get(matched["category"], matched["category"]),
+        "category_label": display_label("appointment_category", matched["category"]),
         "service_name": matched["name"],
         "appointment_date": appointment_date,
         "appointment_time": appointment_time,
@@ -1515,7 +1502,7 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
         "locked": {
             "customer_name": ctx.customer.name or "",
             "pet_name": pet.name if pet else "",
-            "species": _SPECIES_ZH.get(pet.species or "", "") if pet else "",
+            "species": _species_label(pet.species or "") if pet else "",
             "breed": pet.breed if pet else "",
             "open_visits": opens,
         },
@@ -1855,14 +1842,16 @@ def _public_proposal(row: StaffAgentMessage) -> dict[str, Any] | None:
             "kind": "lookup", "title": "请点选客户", "status": row.proposal_status or "shown",
             "candidates": payload.get("candidates") or [], "confirm_label": "",
         }
+    raw_fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+    field_specs = payload.get("field_specs") or []
     proposal = {
         "kind": row.proposal_kind,
         "title": payload.get("title") or row.proposal_kind,
         "status": row.proposal_status or "pending",
         "effect": payload.get("effect") or "",
         "confirm_label": payload.get("confirm_label") or "确认",
-        "fields": payload.get("fields") if isinstance(payload.get("fields"), dict) else {},
-        "field_specs": payload.get("field_specs") or [],
+        "fields": present_card_fields(row.proposal_kind, raw_fields, field_specs),
+        "field_specs": field_specs,
         "items": payload.get("items") if isinstance(payload.get("items"), list) else [],
         "item_specs": payload.get("item_specs") or [],
         "choices": payload.get("choices") or [],
@@ -1893,7 +1882,7 @@ def _identity(db, session, store: str) -> dict[str, Any]:
             pets_q = pets_q.filter(or_(Pet.store == store, Pet.store == "", Pet.store == None))  # noqa: E711
         pets = [{
             "id": row.id, "name": row.name or "未命名",
-            "species": _SPECIES_ZH.get(row.species or "", ""),
+            "species": _species_label(row.species or ""),
             "breed": row.breed or "",
             "selected": bool(pet and row.id == pet.id),
         } for row in pets_q.order_by(Pet.id.asc()).all()]
@@ -1906,12 +1895,12 @@ def _identity(db, session, store: str) -> dict[str, Any]:
         "phone_masked": mask_phone(customer.phone or "") if customer else "",
         "pet_id": pet.id if pet else None,
         "pet_name": pet.name if pet else "",
-        "pet_species": _SPECIES_ZH.get(pet.species or "", "") if pet else "",
+        "pet_species": _species_label(pet.species or "") if pet else "",
         "pet_breed": pet.breed if pet else "",
-        "pet_gender": _GENDER_ZH.get(pet.gender or "", "") if pet else "",
+        "pet_gender": _gender_label(pet.gender or "") if pet else "",
         "pets": pets,
         "visit_id": visit.id if visit and (visit.status or "") != "closed" else None,
-        "visit_status_label": _STATUS_ZH.get(visit.status, "") if visit else "",
+        "visit_status_label": display_label("visit_status", visit.status, blank="", unknown="未标明") if visit else "",
         "open_visit_count": open_count,
     }
 
@@ -1923,7 +1912,7 @@ def _candidate_card(db, customer: Customer, pets: list[Pet]) -> dict[str, Any]:
         "phone_masked": mask_phone(customer.phone or ""),
         "pets": [{
             "id": pet.id, "name": pet.name or "未命名",
-            "species": _SPECIES_ZH.get(pet.species or "", ""),
+            "species": _species_label(pet.species or ""),
             "breed": pet.breed or "",
         } for pet in pets],
     }
@@ -2296,9 +2285,7 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
 def _confirm_visit(db, ctx, proposal, fields, items, requested_visit) -> dict:
     mode, visit = _pick_visit(ctx, proposal, requested_visit)
     cleaned = {field: _plain(fields.get(field)) for field in VISIT_FIELDS}
-    cleaned["visit_type"] = _VISIT_TYPE_MAP.get(cleaned["visit_type"], cleaned["visit_type"] or "outpatient")
-    if cleaned["visit_type"] not in _VISIT_TYPE_MAP.values() and cleaned["visit_type"] not in _VISIT_TYPE_ZH:
-        cleaned["visit_type"] = "outpatient"
+    cleaned["visit_type"] = parse_code("visit_type", cleaned["visit_type"]) or "outpatient"
     cleaned["visit_date"] = _date_or_today(cleaned["visit_date"])
     cleaned["follow_up_at"] = _optional_date(cleaned["follow_up_at"])
     if not cleaned["vet_name"]:
@@ -2525,8 +2512,20 @@ def _confirm_sales(db, ctx, proposal, fields, items, requested_visit) -> dict:
     }
 
 
+def _stored_enum(group: str, value, *, default: str, label: str) -> str:
+    raw = _plain(value, 40)
+    code = parse_code(group, raw) if raw else ""
+    if not raw:
+        return default
+    if not code:
+        raise AgentDraftError(f"{label}不正确")
+    return code
+
+
 def _prevention_payload(fields: dict, mode: str) -> dict:
     is_free = str(fields.get("is_free") or "") in {"是", "true", "1", "yes"}
+    vaccine_type = _stored_enum("vaccine_type", fields.get("vaccine_type"), default="other", label="疫苗类型")
+    deworm_type = _stored_enum("deworm_type", fields.get("deworm_type"), default="external", label="驱虫类型")
     return {
         "mode": mode,
         "item_id": fields.get("item_id"),
@@ -2536,12 +2535,12 @@ def _prevention_payload(fields: dict, mode: str) -> dict:
         "vet_name": _plain(fields.get("vet_name"), 80),
         "batch_no": _plain(fields.get("batch_no"), 80),
         "notes": _plain(fields.get("notes"), 4000),
-        "vaccine_type": _plain(fields.get("vaccine_type"), 40) or "other",
+        "vaccine_type": vaccine_type,
         "dose_number": fields.get("dose_number") or 1,
         "next_due_date": _optional_date(str(fields.get("next_due_date") or "")),
         "is_free": is_free,
         "request_vaccine_consent": True,
-        "deworm_type": _plain(fields.get("deworm_type"), 40) or "external",
+        "deworm_type": deworm_type,
         "weight_kg": fields.get("weight_kg") or 0,
         "dose": _plain(fields.get("dose"), 80),
     }
