@@ -2,7 +2,10 @@
 
 员工选定主品目后填写买几次、送几次、赠品、成交价和有效期。
 名称按固定规则生成。完全相同的组合复用已有目录，不另建一条。
-成交价按次数分到每一次上，分摊后的分必须加总等于成交价。
+成交价只摊在主品目上：同项「送几次」和买的次数一起均摊，余数给靠前的次数；
+附加赠送（另一种品目）按 0 元，不参与分摊。分摊后的分必须加总等于成交价。
+退款只退主品目还没用的次数，附加赠品不退。没有分项、或分项分不清主品和赠品的旧卡，
+按整张卡的剩余次数用同一套分摊退。已写入的分项金额不回写。
 已售卡如果写了分项，核销就按每个品目自己的剩余次数扣；
 没有分项的旧卡仍走原来的共享次数池。
 """
@@ -399,8 +402,31 @@ def _match_ids(item_id: int, extra: list[int]) -> list[int]:
     return ids
 
 
+def allocate_component_cents(parts: list[dict], total_cents: int) -> list[int]:
+    """成交价只摊到主品目。同项买和送算在主品目次数里，附加赠品为 0。
+
+    多个主品目按次数前后相接，余数落在整段靠前的次数上。
+    各分项加总等于成交价（成交价为 0 时全是 0）。
+    """
+    primary_qty = sum(int(part.get("qty") or 0) for part in parts if part.get("role") == "primary")
+    amounts: list[int] = []
+    cursor = 0
+    total_cents = int(total_cents or 0)
+    for part in parts:
+        qty = int(part.get("qty") or 0)
+        if part.get("role") != "primary" or primary_qty <= 0 or qty <= 0 or total_cents <= 0:
+            amounts.append(0)
+            continue
+        amounts.append(cents_for_span(total_cents, primary_qty, cursor, qty))
+        cursor += qty
+    return amounts
+
+
 def attach_components_if_structured(db: Session, card: CustomerPackage) -> None:
-    """按目录上的买送和赠品，给这张新卡写下分项。旧卡没有主品目时什么都不做。"""
+    """按目录上的买送和赠品，给这张新卡写下分项。旧卡没有主品目时什么都不做。
+
+    已有分项的卡直接返回，不改写已经记下的分摊。
+    """
     if not card.product_id or not card.id:
         return
     exists = db.query(CustomerPackageComponent.id).filter(
@@ -443,14 +469,8 @@ def attach_components_if_structured(db: Session, card: CustomerPackage) -> None:
             "qty": int(gift.quantity),
             "match_ids": _match_ids(item.id, gift_alias),
         })
-    amounts = []
-    cursor = 0
     total_cents = money_cents(card.sell_price or 0)
-    quantities = [part["qty"] for part in parts]
-    total_qty = sum(quantities)
-    for qty in quantities:
-        amounts.append(cents_for_span(total_cents, total_qty, cursor, qty))
-        cursor += qty
+    amounts = allocate_component_cents(parts, total_cents)
     used_left = int(card.used_count or 0)
     for part, amount in zip(parts, amounts):
         take = min(used_left, part["qty"])
@@ -596,16 +616,137 @@ def restore_structured_uses(db: Session, covered_json: str) -> None:
             raise ComponentUseError("这张卡的分项次数对不上，不能自动把这次扣次退回去。")
 
 
+def refund_share_cents(amount_cents: int, total: int, used: int) -> int:
+    """未用次数对应的尾段金额。余数在靠前的次数上，已用从前面扣，未用加总不缺不溢。"""
+    total = int(total or 0)
+    used = max(0, int(used or 0))
+    amount_cents = int(amount_cents or 0)
+    if total <= 0 or amount_cents <= 0 or used >= total:
+        return 0
+    return cents_for_span(amount_cents, total, used, total - used)
+
+
+def _capped_uses(rows: list) -> tuple[int, int]:
+    total = 0
+    used = 0
+    for row in rows:
+        qty = max(0, int(getattr(row, "quantity", 0) or 0))
+        take = min(qty, max(0, int(getattr(row, "used_count", 0) or 0)))
+        total += qty
+        used += take
+    return total, used
+
+
+def describe_refund(card: CustomerPackage, rows: list, *, same_item_gift: int = 0) -> dict:
+    """按新规则算这张卡还能退多少。不读、不改已经写下的分摊额。
+
+    有主品目分项：主品目剩余次数 / 主品目总次数 × 成交价（分）。
+    多个主品目合成一个次数池，已用次数相加，余数仍给靠前的次数。
+    附加赠品（role=gift）不退，用没用都不改变主品目退款。
+    分项全是赠品：退 0。
+    没有分项，或分项里没有主品目、又不全是赠品：整张卡剩余次数 / 总次数 × 成交价。
+    买 N 送 M 若已经算进总次数，未用的赠送次数一并按这个均价退。
+    """
+    sell_cents = money_cents(card.sell_price or 0)
+    primaries = [row for row in rows if (getattr(row, "role", "") or "") == "primary"]
+    gifts = [row for row in rows if (getattr(row, "role", "") or "") == "gift"]
+    gift_total, gift_used = _capped_uses(gifts)
+    same_item_gift = max(0, int(same_item_gift or 0))
+    if primaries:
+        basis = "primary"
+        total, used = _capped_uses(primaries)
+        cents = refund_share_cents(sell_cents, total, used)
+    elif rows and all((getattr(row, "role", "") or "") == "gift" for row in rows):
+        basis = "gift_only"
+        total, used, cents = 0, 0, 0
+    else:
+        basis = "card"
+        total = max(0, int(card.total_uses or 0))
+        used = min(total, max(0, int(card.used_count or 0)))
+        cents = refund_share_cents(sell_cents, total, used)
+    amount = round(cents / 100, 2)
+    info = {
+        "amount": amount,
+        "cents": cents,
+        "basis": basis,
+        "primary_total": total,
+        "primary_used": used,
+        "primary_remaining": max(0, total - used),
+        "gift_total": gift_total,
+        "gift_used": gift_used,
+        "gift_remaining": max(0, gift_total - gift_used),
+        "same_item_gift": same_item_gift,
+    }
+    info["confirm"] = _refund_confirm(info)
+    return info
+
+
+def _refund_confirm(info: dict) -> str:
+    amount = f"{info['amount']:.2f}"
+    lines = ["确认把这份套餐退到客户钱包？"]
+    if info["basis"] == "primary":
+        extra = ""
+        if info["same_item_gift"] > 0:
+            extra = f"（含同项赠送 {info['same_item_gift']} 次，未用的按同一均价退）"
+        lines.append(f"主品目未用 {info['primary_remaining']} 次{extra}，退 ¥{amount}。")
+        if info["gift_total"] > 0:
+            lines.append(
+                f"附加赠送共 {info['gift_total']} 次，已用 {info['gift_used']} 次，未用的也不退。"
+            )
+        else:
+            lines.append("附加赠品不退。")
+    elif info["basis"] == "gift_only":
+        lines.append(f"这张卡的分项都是赠品，赠品不退，退 ¥{amount}。")
+    else:
+        lines.append(
+            f"这张卡没有分开记录主品目和赠品，按剩余 {info['primary_remaining']} / {info['primary_total']} 次退 ¥{amount}。"
+        )
+        lines.append("买几次送几次如果已经算在总次数里，未用的赠送次数一并按这个均价退。")
+    lines.append("已用的次数不退。不冲回已核销，不动库存，也不改已打的疫苗记录。")
+    lines.append("钱先入钱包。之后还要在客户档案右侧「钱包退款」里，人工选择微信、支付宝或现金退给客户。")
+    lines.append("不要先把已用套餐抵扣的疫苗收费单整单退掉，否则次数会加回，再退套餐会把已用的也算进去。")
+    lines.append("还没打的疫苗预约需要另外人工取消。")
+    return "\n".join(lines)
+
+
+def refund_preview(db: Session, card: CustomerPackage) -> dict:
+    rows = component_rows(db, card.id) if card.id else []
+    same_item_gift = 0
+    if card.product_id:
+        product = db.get(PackageProduct, card.product_id)
+        if product is not None:
+            same_item_gift = int(product.gift_count or 0)
+    return describe_refund(card, rows, same_item_gift=same_item_gift)
+
+
+def refund_previews(db: Session, cards: list[CustomerPackage]) -> dict[int, dict]:
+    ids = [int(card.id) for card in cards if card.id]
+    grouped: dict[int, list[CustomerPackageComponent]] = {}
+    if ids:
+        rows = db.query(CustomerPackageComponent).filter(
+            CustomerPackageComponent.customer_package_id.in_(ids)
+        ).order_by(CustomerPackageComponent.id).all()
+        for row in rows:
+            grouped.setdefault(int(row.customer_package_id), []).append(row)
+    product_ids = {int(card.product_id) for card in cards if card.product_id}
+    gift_counts: dict[int, int] = {}
+    if product_ids:
+        for product in db.query(PackageProduct).filter(PackageProduct.id.in_(product_ids)).all():
+            gift_counts[int(product.id)] = int(product.gift_count or 0)
+    found = {}
+    for card in cards:
+        if not card.id:
+            continue
+        found[int(card.id)] = describe_refund(
+            card,
+            grouped.get(int(card.id), []),
+            same_item_gift=gift_counts.get(int(card.product_id or 0), 0),
+        )
+    return found
+
+
 def remaining_refund_amount(db: Session, card: CustomerPackage) -> float:
-    rows = component_rows(db, card.id)
-    if rows:
-        cents = sum(max(0, int(row.amount_cents or 0) - int(row.consumed_cents or 0)) for row in rows)
-        return round(cents / 100, 2)
-    total = int(card.total_uses or 0)
-    remaining = max(0, total - int(card.used_count or 0))
-    if total <= 0 or remaining <= 0:
-        return 0.0
-    return round(float(card.sell_price or 0) * remaining / total, 2)
+    return float(refund_preview(db, card)["amount"])
 
 
 def preview_offer(db: Session, spec: OfferSpec) -> dict:

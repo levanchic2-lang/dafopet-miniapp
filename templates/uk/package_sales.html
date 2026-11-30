@@ -129,17 +129,40 @@
           {% else %}<span class="sales-status">{{ row.status }}</span>{% endif %}
         </td>
         <td>{{ row.expires_at or '长期有效' }}</td>
-        <td>¥{{ '%.2f'|format(row.sell_price or 0) }}</td>
+        <td>¥{{ '%.2f'|format(row.sell_price or 0) }}
+          {% if row.status == 'active' and refund_previews.get(row.id) %}
+          {% set preview = refund_previews[row.id] %}
+          <br><span class="sales-muted">
+            {% if preview['basis'] == 'primary' %}剩余可退 ¥{{ '%.2f'|format(preview['amount']) }} · 主品目未用 {{ preview['primary_remaining'] }} 次{% if preview['gift_total'] %} · 赠品不计入{% endif %}
+            {% elif preview['basis'] == 'gift_only' %}剩余可退 ¥{{ '%.2f'|format(preview['amount']) }} · 赠品不退
+            {% else %}剩余可退 ¥{{ '%.2f'|format(preview['amount']) }} · 剩余 {{ preview['primary_remaining'] }} 次{% endif %}
+          </span>
+          {% if (row.used_count or 0) > 0 %}
+          <br><span class="sales-muted">不要整单退已用套餐抵扣的收费单，否则次数会加回。未打的预约请另外取消。</span>
+          {% endif %}
+          {% endif %}
+        </td>
         <td>{{ row.store or '未指定' }}<br><span class="sales-muted">{{ row.operator or '—' }}</span></td>
         <td>
           {% if row.invoice_id %}<a href="/admin/invoices/{{ row.invoice_id }}">查看 #{{ row.invoice_id }}</a>{% else %}<span class="sales-muted">未关联</span>{% endif %}
+          {% if admin_role == 'superadmin' and row.status == 'active' and refund_previews.get(row.id) %}
+          <form method="post" action="/admin/customer-packages/{{ row.id }}/refund" style="margin-top:7px;" onsubmit='return confirm({{ refund_previews[row.id]["confirm"]|tojson }});'>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="note" value="客户退款">
+            <input type="hidden" name="return_to" value="/admin/packages/{{ product.id }}/sales">
+            <button class="sales-cancel-btn" type="submit">退款到钱包</button>
+          </form>
+          {% endif %}
           {% if admin_role == 'superadmin' and row.status == 'active' and (row.used_count or 0) == 0 and not redemption_map.get(row.id, []) %}
-          <form method="post" action="/admin/customer-packages/{{ row.id }}/cancel" style="margin-top:7px;" onsubmit="return confirm('确认撤销这份套餐？撤销后客户不能再核销，记录仍会保留。')">
+          <form method="post" action="/admin/customer-packages/{{ row.id }}/cancel" style="margin-top:7px;" onsubmit="return confirm('确认撤销这份套餐？撤销不退费，只是作废这张卡。已核销的不能在这里撤销，请走退款。撤销后客户不能再核销，记录仍会保留。')">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="reason" value="价格或录入错误">
             <input type="hidden" name="return_to" value="/admin/packages/{{ product.id }}/sales">
             <button class="sales-cancel-btn" type="submit">撤销售卖</button>
           </form>
+          <div class="sales-muted">撤销不退费。已核销请走退款。</div>
+          {% elif admin_role == 'superadmin' and row.status == 'active' and ((row.used_count or 0) > 0 or redemption_map.get(row.id, [])) %}
+          <div class="sales-muted">已核销不能撤销。撤销不退费，请用退款到钱包。</div>
           {% endif %}
         </td>
       </tr>

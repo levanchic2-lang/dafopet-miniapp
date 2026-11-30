@@ -13760,7 +13760,7 @@ async def page_admin_customer_detail(
     )
     active_packages_count = sum(1 for p in customer_packages if p.status == "active")
     # 客户档案里售卖套餐：staff 只看本店+通用，避免售错门店的套餐
-    from app.services.package_offer import sellable_products
+    from app.services.package_offer import refund_previews, sellable_products
     package_products = sellable_products(db, _get_admin_store(request))
 
     # ── 押金 ──
@@ -13866,6 +13866,7 @@ async def page_admin_customer_detail(
             # 套餐
             "customer_packages": customer_packages,
             "active_packages_count": active_packages_count,
+            "refund_previews": refund_previews(db, customer_packages),
             "package_notices": _package_notices(db, request, customer_id, active_pet_id or None),
             "package_products": package_products,
             "package_category_zh": _PACKAGE_CATEGORY_ZH,
@@ -16333,9 +16334,11 @@ async def admin_package_sales(
         ),
     }
 
+    from app.services.package_offer import refund_previews
     return templates.TemplateResponse(request, "uk/package_sales.html", {
         "product": product,
         "package_rows": package_rows,
+        "refund_previews": refund_previews(db, package_rows),
         "redemption_map": redemption_map,
         "metrics": metrics,
         "q": keyword,
@@ -16925,8 +16928,13 @@ async def admin_customer_package_refund(
     db: Session = Depends(get_db),
     csrf_token: str = Form(""),
     note: str = Form(""),
+    return_to: str = Form(""),
 ):
-    """退掉未用完的套餐。旧卡按剩余次数比例；按品目售出的卡按分摊后的剩余金额。仅 superadmin。"""
+    """把未用的主品目次数退进客户钱包。仅 superadmin。
+
+    不冲回已核销，不改库存，不改疫苗记录，也不改写已记下的分摊额。
+    钱只进钱包，原路退回微信/支付宝/现金仍走钱包退款。
+    """
     if not request.session.get("admin"):
         return RedirectResponse("/admin/login")
     _require_csrf(request, csrf_token)
@@ -16934,28 +16942,58 @@ async def admin_customer_package_refund(
     cp = db.get(CustomerPackage, cp_id)
     if not cp:
         raise HTTPException(404)
+    fallback = f"/admin/customers/{cp.customer_id}?tab=packages"
+    redirect_to = _safe_next(return_to, fallback)
+    sep = "&" if "?" in redirect_to else "?"
     if cp.status != "active":
         return RedirectResponse(
-            f"/admin/customers/{cp.customer_id}?tab=packages&msg=该套餐已非激活状态", status_code=303,
+            f"{redirect_to}{sep}msg=" + quote("该套餐已非激活状态"),
+            status_code=303,
         )
-    from app.services.package_offer import remaining_refund_amount
-    remaining = max(0, cp.total_uses - cp.used_count)
-    refund_amt = remaining_refund_amount(db, cp)
+    from app.services.package_offer import refund_preview
+    preview = refund_preview(db, cp)
+    refund_amt = float(preview["amount"])
+    operator = request.session.get("admin_username", "admin")
+    if preview["basis"] == "primary":
+        brief = f"主品目未用 {preview['primary_remaining']}/{preview['primary_total']}，赠品不退"
+    elif preview["basis"] == "gift_only":
+        brief = "赠品不退"
+    else:
+        brief = f"剩余 {preview['primary_remaining']}/{preview['primary_total']} 次"
+    wallet_note = f"套餐退款 {cp.name}（{brief}）"
     if refund_amt > 0:
         wallet = _get_or_create_wallet(db, cp.customer_id)
         _wallet_apply_tx(
             db, wallet, tx_type="adjust", amount=refund_amt,
-            operator=request.session.get("admin_username", "admin"),
+            operator=operator,
             store=_get_admin_store(request),
-            note=f"套餐退款 {cp.name}（剩 {remaining}/{cp.total_uses}）",
+            note=wallet_note,
         )
+    reason = (note or "").strip()[:200]
     cp.status = "refunded"
-    cp.note = ((cp.note or "") + f"\n[退款 ¥{refund_amt:.2f}：{note}]").strip()
+    cp.note = ((cp.note or "") + f"\n[退款到钱包 ¥{refund_amt:.2f}：{brief}；{reason}]").strip()
     db.commit()
-    return RedirectResponse(
-        f"/admin/customers/{cp.customer_id}?tab=packages&msg=已退款 ¥{refund_amt:.2f} 到钱包",
-        status_code=303,
-    )
+    _audit(db, request, "package_sale_refund", application_id=None, detail={
+        "customer_package_id": cp.id,
+        "customer_id": cp.customer_id,
+        "pet_id": cp.pet_id,
+        "product_id": cp.product_id,
+        "package_name": cp.name,
+        "sell_price": cp.sell_price,
+        "refund_amount": refund_amt,
+        "refund_cents": preview["cents"],
+        "basis": preview["basis"],
+        "primary_total": preview["primary_total"],
+        "primary_used": preview["primary_used"],
+        "primary_remaining": preview["primary_remaining"],
+        "gift_total": preview["gift_total"],
+        "gift_used": preview["gift_used"],
+        "same_item_gift": preview["same_item_gift"],
+        "note": reason,
+    })
+    db.commit()
+    msg = f"已退 ¥{refund_amt:.2f} 到钱包（{brief}）。请到客户档案右侧「钱包退款」，选择微信、支付宝或现金退给客户。"
+    return RedirectResponse(f"{redirect_to}{sep}msg=" + quote(msg), status_code=303)
 
 
 @app.post("/admin/customer-packages/{cp_id}/cancel")
