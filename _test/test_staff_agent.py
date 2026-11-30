@@ -1441,5 +1441,247 @@ class StaffAgentDraftTests(unittest.TestCase):
             db.close()
 
 
+    def _lookup_cards(self, body):
+        return [
+            row for row in body.get("messages") or []
+            if row.get("proposal") and row["proposal"].get("kind") == "lookup"
+        ]
+
+    def _message_text(self, body):
+        return "\n".join((row.get("content") or "") for row in body.get("messages") or [])
+
+    def test_lock_hides_every_search_until_the_next_lookup(self):
+        nurse = self.client.post(
+            "/api/staff-miniapp/agent/messages",
+            json={"text": "护士隔离检索"},
+            headers=self.nurse,
+        )
+        self.assertEqual(nurse.status_code, 200, nurse.text)
+        self.assertIn("不会新建客户", nurse.json()["reply"])
+
+        db = SessionLocal()
+        try:
+            from app.services.staff_agent import ensure_session
+            session = ensure_session(db, "agent_doctor")
+            db.add(StaffAgentMessage(
+                session_id=session.id, role="user", content="这段病历还在",
+            ))
+            db.add(StaffAgentMessage(
+                session_id=session.id, role="user", content="旧尾号7494",
+            ))
+            db.add(StaffAgentMessage(
+                session_id=session.id, role="assistant",
+                content="找到以下客户。请在页面上点选锁定，系统不会自动猜中。",
+            ))
+            db.add(StaffAgentMessage(
+                session_id=session.id, role="assistant", content="",
+                proposal_kind="lookup", proposal_status="shown",
+                proposal_json=json.dumps({
+                    "kind": "lookup", "title": "请点选客户",
+                    "candidates": [{"customer_id": self.twin_id, "customer_name": "旧候选", "pets": []}],
+                }, ensure_ascii=False),
+            ))
+            db.add(StaffAgentMessage(
+                session_id=session.id, role="user", content="旧未命中词",
+            ))
+            db.add(StaffAgentMessage(
+                session_id=session.id, role="assistant",
+                content="没有找到匹配的客户。这次不会新建客户，请换电话尾号、宠物名或品种再试。",
+            ))
+            db.commit()
+            before = _counts(db)
+        finally:
+            db.close()
+
+        many = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "尾号1111"}, headers=self.doctor,
+        )
+        self.assertEqual(many.status_code, 200, many.text)
+        self.assertFalse(many.json()["locked"])
+        self.assertGreaterEqual(len(self._lookup_cards(many.json())), 1)
+        self.assertIn("请点选客户", json.dumps(many.json(), ensure_ascii=False))
+        one = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "柯基"}, headers=self.doctor,
+        )
+        self.assertEqual(one.status_code, 200, one.text)
+        self.assertFalse(one.json()["locked"])
+        miss = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "不存在的龙猫zzz"}, headers=self.doctor,
+        )
+        self.assertEqual(miss.status_code, 200, miss.text)
+        self.assertIn("不会新建客户", miss.json()["reply"])
+
+        locked = self._lock(self.customer_id, self.pet_id)
+        self.assertEqual(locked.status_code, 200, locked.text)
+        body = locked.json()
+        self.assertTrue(body["locked"])
+        self.assertFalse(body["wrote"])
+        blob = json.dumps(body, ensure_ascii=False)
+        self.assertEqual(self._lookup_cards(body), [])
+        for phrase in ("请点选客户", "未锁定", "请在页面上点选锁定", "不会新建客户", "另一客户", "旺财", "旧候选", "旧尾号7494", "旧未命中词", "尾号1111", "不存在的龙猫zzz"):
+            self.assertNotIn(phrase, blob)
+        self.assertNotIn(PHONE, blob)
+        self.assertIn("已锁定 豆豆 · 柯基", blob)
+        self.assertIn("这段病历还在", self._message_text(body))
+        pets = {row["name"]: row for row in body["identity"]["pets"]}
+        self.assertEqual(set(pets), {"豆豆", "小黑", "小白"})
+        self.assertTrue(pets["豆豆"]["selected"])
+        self.assertFalse(pets["小黑"]["selected"])
+        self.assertEqual(body["identity"]["customer_id"], self.customer_id)
+        self.assertEqual(body["identity"]["pet_name"], "豆豆")
+        self.assertEqual(body["identity"]["pet_breed"], "柯基")
+
+        drafted = self._draft("咳嗽两天", {
+            "reply": "病历草稿已整理。",
+            "drafts": [{"kind": "visit_chart", "chief_complaint": "咳嗽两天"}],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        card = self._pending(drafted.json(), "visit_chart")[0]
+
+        switched = self._lock(self.customer_id, self.bare_id)
+        self.assertEqual(switched.status_code, 200, switched.text)
+        switched_body = switched.json()
+        switched_blob = json.dumps(switched_body, ensure_ascii=False)
+        self.assertTrue(switched_body["locked"])
+        self.assertEqual(switched_body["identity"]["customer_id"], self.customer_id)
+        self.assertEqual(switched_body["identity"]["pet_id"], self.bare_id)
+        self.assertEqual(switched_body["identity"]["pet_name"], "小黑")
+        self.assertIn("已锁定 小黑 · 狸花", switched_blob)
+        self.assertIn("已锁定 豆豆 · 柯基", switched_blob)
+        self.assertIn("这段病历还在", switched_blob)
+        self.assertEqual(self._lookup_cards(switched_body), [])
+        self.assertNotIn("另一客户", switched_blob)
+        self.assertNotIn("请点选客户", switched_blob)
+        kept_card = next(row for row in switched_body["messages"] if row["id"] == card["id"])
+        self.assertEqual(kept_card["proposal"]["status"], "dismissed")
+        sibling = {row["name"]: row for row in switched_body["identity"]["pets"]}
+        self.assertTrue(sibling["小黑"]["selected"])
+        self.assertFalse(sibling["豆豆"]["selected"])
+        self.assertIn("小白", sibling)
+
+        again = self._lock(self.customer_id, self.bare_id)
+        self.assertEqual(
+            sum(1 for row in again.json()["messages"] if row.get("content") == "已锁定 小黑 · 狸花"),
+            1,
+        )
+        self.assertEqual(again.json()["identity"]["pet_id"], self.bare_id)
+
+        db = SessionLocal()
+        try:
+            self.assertEqual(_counts(db), before)
+            legacy_user = db.query(StaffAgentMessage).filter(StaffAgentMessage.content == "旧尾号7494").one()
+            self.assertEqual(legacy_user.proposal_kind, "lookup_context")
+            self.assertEqual(legacy_user.proposal_status, "retired")
+            legacy_card = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.proposal_json.like("%旧候选%"),
+            ).one()
+            self.assertEqual(legacy_card.proposal_kind, "lookup")
+            self.assertEqual(legacy_card.proposal_status, "retired")
+            self.assertIn("旧候选", legacy_card.proposal_json)
+            from app.services.staff_agent import ensure_session
+            doctor_session = ensure_session(db, "agent_doctor")
+            fresh = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.session_id == doctor_session.id,
+                StaffAgentMessage.content == "尾号1111",
+            ).all()
+            self.assertTrue(fresh)
+            self.assertTrue(all(row.proposal_status == "retired" for row in fresh))
+            missed = db.query(StaffAgentMessage).filter(StaffAgentMessage.content == "不存在的龙猫zzz").one()
+            self.assertEqual(missed.proposal_kind, "lookup_context")
+            self.assertEqual(missed.proposal_status, "retired")
+            legacy_miss = db.query(StaffAgentMessage).filter(StaffAgentMessage.content == "旧未命中词").one()
+            self.assertEqual(legacy_miss.proposal_kind, "lookup_context")
+            self.assertEqual(legacy_miss.proposal_status, "retired")
+        finally:
+            db.close()
+
+        nurse_now = self.client.get("/api/staff-miniapp/agent", headers=self.nurse)
+        self.assertEqual(nurse_now.status_code, 200, nurse_now.text)
+        self.assertIn("护士隔离检索", json.dumps(nurse_now.json(), ensure_ascii=False))
+        self.assertNotIn("护士隔离检索", json.dumps(again.json(), ensure_ascii=False))
+
+        unlocked = self.client.post("/api/staff-miniapp/agent/unlock", headers=self.doctor)
+        self.assertEqual(unlocked.status_code, 200, unlocked.text)
+        unlocked_body = unlocked.json()
+        unlocked_blob = json.dumps(unlocked_body, ensure_ascii=False)
+        self.assertFalse(unlocked_body["locked"])
+        self.assertFalse(unlocked_body["wrote"])
+        self.assertIsNone(unlocked_body["identity"]["customer_id"])
+        self.assertGreater(len(unlocked_body["messages"]), 0)
+        self.assertIn("已锁定 小黑 · 狸花", unlocked_blob)
+        self.assertIn("这段病历还在", unlocked_blob)
+        self.assertEqual(self._lookup_cards(unlocked_body), [])
+        self.assertNotIn("请点选客户", unlocked_blob)
+        self.assertNotIn("尾号1111", unlocked_blob)
+        self.assertNotIn("旧尾号7494", unlocked_blob)
+
+        found = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "柴犬"}, headers=self.doctor,
+        )
+        self.assertEqual(found.status_code, 200, found.text)
+        found_body = found.json()
+        self.assertFalse(found_body["locked"])
+        cards = self._lookup_cards(found_body)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["proposal"]["status"], "shown")
+        names = {row["customer_name"] for row in cards[0]["proposal"]["candidates"]}
+        self.assertEqual(names, {"另一客户"})
+        self.assertNotIn("尾号1111", self._message_text(found_body))
+        self.assertNotIn("旧尾号7494", self._message_text(found_body))
+        self.assertIn("柴犬", self._message_text(found_body))
+
+        db = SessionLocal()
+        try:
+            twin_pet = db.query(Pet).filter(Pet.customer_id == self.twin_id).one()
+            twin_pet_id = twin_pet.id
+        finally:
+            db.close()
+        twin_locked = self._lock(self.twin_id, twin_pet_id)
+        self.assertEqual(twin_locked.status_code, 200, twin_locked.text)
+        twin_blob = json.dumps(twin_locked.json(), ensure_ascii=False)
+        self.assertTrue(twin_locked.json()["locked"])
+        self.assertEqual(twin_locked.json()["identity"]["customer_name"], "另一客户")
+        self.assertEqual(twin_locked.json()["identity"]["pet_name"], "旺财")
+        self.assertIn("已锁定 旺财 · 柴犬", twin_blob)
+        self.assertEqual(self._lookup_cards(twin_locked.json()), [])
+        self.assertNotIn("请点选客户", twin_blob)
+        self.assertNotIn("尾号1111", twin_blob)
+        self.assertNotIn(PHONE, twin_blob)
+
+        drafted_after = self._draft("主诉打喷嚏", {
+            "reply": "只记录打喷嚏。",
+            "drafts": [],
+        })
+        self.assertEqual(drafted_after.status_code, 200, drafted_after.text)
+        sent = json.dumps(drafted_after.captured.get("messages") or [], ensure_ascii=False)
+        self.assertNotIn("尾号1111", sent)
+        self.assertNotIn("旧尾号7494", sent)
+        self.assertNotIn("不存在的龙猫zzz", sent)
+        self.assertNotIn("请点选客户", sent)
+        self.assertNotIn("请在页面上点选锁定", sent)
+        self.assertNotIn(PHONE, sent)
+
+        first_open = self.client.get(
+            f"/api/staff-miniapp/agent?visit_id={self.single_visit_id}", headers=self.doctor,
+        )
+        second_open = self.client.get(
+            f"/api/staff-miniapp/agent?visit_id={self.single_visit_id}", headers=self.doctor,
+        )
+        self.assertEqual(first_open.status_code, 200, first_open.text)
+        self.assertTrue(first_open.json()["locked"])
+        self.assertEqual(first_open.json()["identity"]["pet_name"], "小白")
+
+        def _notice_count(payload):
+            return sum(1 for row in payload["messages"] if row.get("content") == "已锁定 小白 · 英短")
+
+        self.assertEqual(_notice_count(first_open.json()), _notice_count(second_open.json()))
+        self.assertGreaterEqual(_notice_count(first_open.json()), 1)
+        db = SessionLocal()
+        try:
+            self.assertEqual(_counts(db), before)
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

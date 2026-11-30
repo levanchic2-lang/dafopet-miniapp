@@ -12,10 +12,11 @@
 
     <view wx:if="{{locked}}" class="identity-card">
       <view class="identity-row"><text class="identity-label">客户</text><text class="identity-value">{{identity.customer_name}}{{identity.phone_masked ? ' · ' + identity.phone_masked : ''}}</text></view>
-      <view class="identity-row"><text class="identity-label">宠物</text><text class="identity-value">{{identity.pet_name || '尚未点选'}}{{identity.pet_species ? ' · ' + identity.pet_species : ''}}</text></view>
+      <view class="identity-row"><text class="identity-label">宠物</text><text class="identity-value">{{identity.pet_name || '尚未点选'}}{{identity.pet_breed ? ' · ' + identity.pet_breed : (identity.pet_species ? ' · ' + identity.pet_species : '')}}</text></view>
       <view class="identity-row" wx:if="{{identity.open_visit_count}}"><text class="identity-label">未结束病历</text><text class="identity-value">{{identity.open_visit_count}} 份{{identity.visit_id ? ' · 当前 #' + identity.visit_id : ''}}</text></view>
-      <view class="pet-switch">
-        <button wx:for="{{identity.pets}}" wx:key="id" wx:if="{{!item.selected}}" class="pet-chip" data-customer="{{identity.customer_id}}" data-pet="{{item.id}}" bindtap="lockCandidate">改锁 {{item.name}}</button>
+      <view wx:if="{{identity.pets.length > 1 || (identity.pets.length && !identity.pet_id)}}" class="pet-switch">
+        <view class="pet-switch-label">更换宠物</view>
+        <button wx:for="{{identity.pets}}" wx:key="id" wx:if="{{!item.selected}}" class="pet-chip" disabled="{{busy}}" data-customer="{{identity.customer_id}}" data-pet="{{item.id}}" bindtap="lockCandidate">{{item.name}}{{item.breed ? ' · ' + item.breed : ''}}</button>
       </view>
       <button class="dismiss-button" bindtap="changeCustomer" disabled="{{busy}}">更换客户</button>
     </view>
@@ -25,8 +26,8 @@
       <view class="draft-head"><text>从客户页带来</text><text>待点选</text></view>
       <view class="candidate-name">{{focus.customer_name}}</view>
       <view class="candidate-phone">{{focus.phone_masked || '未登记手机号'}}</view>
-      <button wx:for="{{focus.pets}}" wx:key="id" class="confirm-button" data-customer="{{focus.customer_id}}" data-pet="{{item.id}}" bindtap="lockCandidate">锁定 {{item.name}}</button>
-      <button wx:if="{{!focus.pets.length}}" class="confirm-button" data-customer="{{focus.customer_id}}" data-pet="0" bindtap="lockCandidate">锁定这位客户</button>
+      <button wx:for="{{focus.pets}}" wx:key="id" class="confirm-button" disabled="{{busy}}" data-customer="{{focus.customer_id}}" data-pet="{{item.id}}" bindtap="lockCandidate">锁定 {{item.name}}</button>
+      <button wx:if="{{!focus.pets.length}}" class="confirm-button" disabled="{{busy}}" data-customer="{{focus.customer_id}}" data-pet="0" bindtap="lockCandidate">锁定这位客户</button>
     </view>
     <view wx:if="{{locked && !llmConfigured}}" class="agent-warning">服务器尚未配置整理模型。现在可以查找客户，但不能生成单据草稿，也不会写入。</view>
     <view wx:if="{{locked && !speechConfigured}}" class="agent-warning">语音转写未配置。可以继续用文字。</view>
@@ -40,18 +41,18 @@
           <text>{{item.content}}</text>
         </view>
 
-        <view wx:if="{{item.proposal && item.proposal.kind === 'lookup'}}" class="draft-card">
+        <view wx:if="{{item.proposal && item.proposal.kind === 'lookup' && !locked && item.proposal.status !== 'retired'}}" class="draft-card">
           <view class="draft-head"><text>请点选客户</text><text>未锁定</text></view>
           <view wx:for="{{item.proposal.candidates}}" wx:for-item="candidate" wx:key="customer_id" class="candidate">
             <view class="candidate-name">{{candidate.customer_name}}</view>
             <view class="candidate-phone">{{candidate.phone_masked || '未登记手机号'}}</view>
             <view class="candidate-pets">{{candidate.pets.length ? '' : '名下暂无可见宠物'}}</view>
-            <button wx:for="{{candidate.pets}}" wx:for-item="pet" wx:key="id" class="confirm-button" data-customer="{{candidate.customer_id}}" data-pet="{{pet.id}}" bindtap="lockCandidate">锁定 {{pet.name}}{{pet.breed ? ' · ' + pet.breed : ''}}</button>
-            <button wx:if="{{!candidate.pets.length}}" class="confirm-button" data-customer="{{candidate.customer_id}}" data-pet="0" bindtap="lockCandidate">锁定这位客户</button>
+            <button wx:for="{{candidate.pets}}" wx:for-item="pet" wx:key="id" class="confirm-button" disabled="{{busy}}" data-customer="{{candidate.customer_id}}" data-pet="{{pet.id}}" bindtap="lockCandidate">锁定 {{pet.name}}{{pet.breed ? ' · ' + pet.breed : ''}}</button>
+            <button wx:if="{{!candidate.pets.length}}" class="confirm-button" disabled="{{busy}}" data-customer="{{candidate.customer_id}}" data-pet="0" bindtap="lockCandidate">锁定这位客户</button>
           </view>
         </view>
 
-        <view wx:if="{{item.proposal && item.proposal.kind !== 'lookup'}}" class="draft-card">
+        <view wx:if="{{item.proposal && item.proposal.kind !== 'lookup' && item.proposal.kind !== 'lookup_context'}}" class="draft-card">
           <view class="draft-head"><text>{{item.proposal.title}}</text><text>{{item.proposal.status === 'confirmed' ? '已写入' : item.proposal.status === 'dismissed' ? '已放弃' : '待核对'}}</text></view>
           <view wx:if="{{item.proposal.effect}}" class="effect">{{item.proposal.effect}}</view>
           <view wx:if="{{item.proposal.choices && item.proposal.choices.length}}" class="choices">

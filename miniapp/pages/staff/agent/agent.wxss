@@ -56,6 +56,8 @@
 .choice.on{background:#171717;color:#fff}
 .choice::after,.pet-chip::after{border:0}
 .pet-switch{display:flex;flex-wrap:wrap;gap:8rpx;padding:12rpx 16rpx 0}
+.pet-switch-label{flex:0 0 100%;color:#66625d;font-size:20rpx;letter-spacing:2rpx;line-height:1.4}
 .pet-chip{margin:0;height:64rpx;padding:0 16rpx;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:20rpx;line-height:64rpx}
+.pet-chip[disabled]{color:#b6b6b1;border-color:#d8d8d4;background:#f6f6f4}
 .stop-button{height:80rpx;border:0;border-radius:0;background:#7c302c;color:#fff;font-size:24rpx;line-height:80rpx}
 .stop-button::after{border:0}
