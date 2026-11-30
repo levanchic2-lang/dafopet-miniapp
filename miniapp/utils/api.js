@@ -51,14 +51,14 @@ function staffToken() {
   try { return wx.getStorageSync("STAFF_TOKEN") || ""; } catch (e) { return ""; }
 }
 
-function staffRequest(path, method = "GET", data = {}) {
+function staffRequest(path, method = "GET", data = {}, timeout) {
   return new Promise((resolve, reject) => {
     const token = staffToken();
     if (!token) {
       reject({ statusCode: 401, detail: "请先登录员工端" });
       return;
     }
-    wx.request({
+    const options = {
       url: base() + path,
       method,
       data,
@@ -80,17 +80,19 @@ function staffRequest(path, method = "GET", data = {}) {
         reject(Object.assign({ statusCode: res.statusCode }, res.data || { detail: "请求失败" }));
       },
       fail: reject
-    });
+    };
+    if (timeout) options.timeout = timeout;
+    wx.request(options);
   });
 }
 
 function staffGet(path, data = {}) { return staffRequest(path, "GET", data); }
-function staffPost(path, data = {}) { return staffRequest(path, "POST", data); }
-function staffUpload(path, filePath, formData = {}, name = "file") {
+function staffPost(path, data = {}, timeout) { return staffRequest(path, "POST", data, timeout); }
+function staffUpload(path, filePath, formData = {}, name = "file", timeout) {
   return new Promise((resolve, reject) => {
     const token = staffToken();
     if (!token) { reject({ statusCode: 401, detail: "请先登录员工端" }); return; }
-    wx.uploadFile({
+    const options = {
       url: base() + path, filePath, name, formData,
       header: { "Authorization": "Bearer " + token },
       success: (res) => {
@@ -100,7 +102,9 @@ function staffUpload(path, filePath, formData = {}, name = "file") {
         else reject(Object.assign({ statusCode: res.statusCode }, data));
       },
       fail: reject
-    });
+    };
+    if (timeout) options.timeout = timeout;
+    wx.uploadFile(options);
   });
 }
 

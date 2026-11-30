@@ -1,0 +1,96 @@
+<view class="staff-page agent-page has-composer">
+  <view wx:if="{{loading}}" class="staff-loading">正在读取…</view>
+  <view wx:if="{{error}}" class="staff-error">{{error}}</view>
+
+  <block wx:if="{{!loading}}">
+    <view class="agent-hero">
+      <view class="staff-eyebrow">员工对话</view>
+      <view class="agent-pet">{{locked ? (identity.pet_name || identity.customer_name || '已锁定') : '先锁定客户'}}</view>
+      <view class="agent-sub" wx:if="{{locked}}">{{identity.customer_name}}{{identity.phone_masked ? ' · ' + identity.phone_masked : ''}}{{identity.pet_name ? ' · ' + identity.pet_name : ''}}{{identity.pet_breed ? ' · ' + identity.pet_breed : ''}}{{identity.visit_id ? ' · 病历 #' + identity.visit_id : ''}}</view>
+      <view class="agent-sub" wx:else>说出电话、尾号、宠物名或品种。有多位时请点选，不会自动写入。</view>
+    </view>
+
+    <view wx:if="{{locked}}" class="identity-card">
+      <view class="identity-row"><text class="identity-label">客户</text><text class="identity-value">{{identity.customer_name}}{{identity.phone_masked ? ' · ' + identity.phone_masked : ''}}</text></view>
+      <view class="identity-row"><text class="identity-label">宠物</text><text class="identity-value">{{identity.pet_name || '尚未点选'}}{{identity.pet_species ? ' · ' + identity.pet_species : ''}}</text></view>
+      <view class="identity-row" wx:if="{{identity.open_visit_count}}"><text class="identity-label">未结束病历</text><text class="identity-value">{{identity.open_visit_count}} 份{{identity.visit_id ? ' · 当前 #' + identity.visit_id : ''}}</text></view>
+      <view class="pet-switch">
+        <button wx:for="{{identity.pets}}" wx:key="id" wx:if="{{!item.selected}}" class="pet-chip" data-customer="{{identity.customer_id}}" data-pet="{{item.id}}" bindtap="lockCandidate">改锁 {{item.name}}</button>
+      </view>
+      <button class="dismiss-button" bindtap="changeCustomer" disabled="{{busy}}">更换客户</button>
+    </view>
+
+    <view wx:if="{{notice}}" class="agent-warning">{{notice}}</view>
+    <view wx:if="{{focus && !locked}}" class="draft-card">
+      <view class="draft-head"><text>从客户页带来</text><text>待点选</text></view>
+      <view class="candidate-name">{{focus.customer_name}}</view>
+      <view class="candidate-phone">{{focus.phone_masked || '未登记手机号'}}</view>
+      <button wx:for="{{focus.pets}}" wx:key="id" class="confirm-button" data-customer="{{focus.customer_id}}" data-pet="{{item.id}}" bindtap="lockCandidate">锁定 {{item.name}}</button>
+      <button wx:if="{{!focus.pets.length}}" class="confirm-button" data-customer="{{focus.customer_id}}" data-pet="0" bindtap="lockCandidate">锁定这位客户</button>
+    </view>
+    <view wx:if="{{locked && !llmConfigured}}" class="agent-warning">服务器尚未配置整理模型。现在可以查找客户，但不能生成单据草稿，也不会写入。</view>
+    <view wx:if="{{locked && !speechConfigured}}" class="agent-warning">语音转写未配置。可以继续用文字。</view>
+
+    <view class="thread">
+      <block wx:for="{{messages}}" wx:key="id" wx:for-index="messageIndex">
+        <view wx:if="{{item.content}}" class="bubble {{item.role === 'user' ? 'user' : ''}}">
+          <view class="bubble-meta">{{item.role === 'user' ? '我' : '助手'}} · {{item.created_at}}</view>
+          <text>{{item.content}}</text>
+        </view>
+
+        <view wx:if="{{item.proposal && item.proposal.kind === 'lookup'}}" class="draft-card">
+          <view class="draft-head"><text>请点选客户</text><text>未锁定</text></view>
+          <view wx:for="{{item.proposal.candidates}}" wx:for-item="candidate" wx:key="customer_id" class="candidate">
+            <view class="candidate-name">{{candidate.customer_name}}</view>
+            <view class="candidate-phone">{{candidate.phone_masked || '未登记手机号'}}</view>
+            <view class="candidate-pets">{{candidate.pets.length ? '' : '名下暂无可见宠物'}}</view>
+            <button wx:for="{{candidate.pets}}" wx:for-item="pet" wx:key="id" class="confirm-button" data-customer="{{candidate.customer_id}}" data-pet="{{pet.id}}" bindtap="lockCandidate">锁定 {{pet.name}}{{pet.breed ? ' · ' + pet.breed : ''}}</button>
+            <button wx:if="{{!candidate.pets.length}}" class="confirm-button" data-customer="{{candidate.customer_id}}" data-pet="0" bindtap="lockCandidate">锁定这位客户</button>
+          </view>
+        </view>
+
+        <view wx:if="{{item.proposal && item.proposal.kind !== 'lookup'}}" class="draft-card">
+          <view class="draft-head"><text>{{item.proposal.title}}</text><text>{{item.proposal.status === 'confirmed' ? '已写入' : item.proposal.status === 'dismissed' ? '已放弃' : '待核对'}}</text></view>
+          <view wx:if="{{item.proposal.effect}}" class="effect">{{item.proposal.effect}}</view>
+          <view wx:if="{{item.proposal.choices && item.proposal.choices.length}}" class="choices">
+            <view class="draft-label">点选未结束病历</view>
+            <button wx:for="{{item.proposal.choices}}" wx:for-item="choice" wx:key="id" class="choice {{item.form.visit_id === choice.id ? 'on' : ''}}" data-index="{{messageIndex}}" data-visit="{{choice.id}}" bindtap="chooseVisit" disabled="{{item.proposal.status !== 'pending'}}">{{choice.label}}</button>
+          </view>
+          <view wx:for="{{item.fieldRows}}" wx:for-item="spec" wx:for-index="rowIndex" wx:key="key" class="draft-field">
+            <view class="draft-label">{{spec.label}}</view>
+            <view wx:if="{{spec.readonly}}" class="readonly">{{spec.value}}</view>
+            <textarea wx:else data-index="{{messageIndex}}" data-row-index="{{rowIndex}}" data-field="{{spec.key}}" value="{{spec.value}}" bindinput="onField" disabled="{{item.proposal.status !== 'pending'}}" auto-height maxlength="12000"/>
+          </view>
+          <view wx:for="{{item.itemRows}}" wx:for-item="line" wx:for-index="lineIndex" wx:key="lineIndex" class="drug-card">
+            <view class="drug-title">项目 {{lineIndex + 1}}</view>
+            <view wx:for="{{line.cells}}" wx:for-item="spec" wx:for-index="cellIndex" wx:key="key" class="draft-field">
+              <view class="draft-label">{{spec.label}}</view>
+              <view wx:if="{{spec.readonly}}" class="readonly">{{spec.value}}</view>
+              <input wx:else data-index="{{messageIndex}}" data-item-index="{{lineIndex}}" data-cell-index="{{cellIndex}}" data-field="{{spec.key}}" value="{{spec.value}}" bindinput="onItemField" disabled="{{item.proposal.status !== 'pending'}}"/>
+            </view>
+          </view>
+          <block wx:if="{{item.proposal.status === 'pending'}}">
+            <button class="confirm-button" data-index="{{messageIndex}}" bindtap="confirmProposal" loading="{{busy}}" disabled="{{busy}}">{{item.proposal.confirm_label || '确认'}}</button>
+            <button class="dismiss-button" data-index="{{messageIndex}}" bindtap="dismissProposal" disabled="{{busy}}">先不采用</button>
+          </block>
+        </view>
+      </block>
+      <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要写的病历、处方、麻醉、美容、商品、疫苗、驱虫。认成哪一种，就给出草稿。</view>
+    </view>
+  </block>
+</view>
+
+<view wx:if="{{!loading}}" class="composer">
+  <view wx:if="{{recording}}" class="recording-panel">
+    <view class="recording-label">正在听写，结束后会填进输入框，不会直接发送</view>
+    <view class="recording-time">{{elapsedLabel}}</view>
+    <button class="stop-button" bindtap="stopRecording">结束听写</button>
+  </view>
+  <block wx:else>
+    <textarea value="{{draftText}}" bindinput="onDraft" maxlength="4000" placeholder="说出电话、宠物，或要办理的内容。回复确认不会保存。" auto-height disabled="{{busy}}"/>
+    <view class="composer-actions">
+      <button class="voice-button" bindtap="startRecording" loading="{{startingRecording}}" disabled="{{busy || startingRecording || !speechConfigured}}">语音</button>
+      <button class="send-button" bindtap="sendText" loading="{{busy}}" disabled="{{busy || !draftText}}">发送</button>
+    </view>
+  </block>
+</view>

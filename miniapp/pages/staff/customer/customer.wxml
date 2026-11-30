@@ -7,6 +7,7 @@
       <view class="detail-title">{{customer.name}}</view>
       <view class="detail-sub">{{customer.phone_masked || '未登记手机号'}} · {{customer.pets.length}} 只宠物</view>
       <view class="detail-sub">{{customer.wechat_bound ? '微信已绑定' : '微信未绑定'}}</view>
+      <button class="detail-call" bindtap="openAgent">用对话办理</button>
       <button wx:if="{{customer.phone}}" class="detail-call" bindtap="callCustomer">联系客户</button>
       <button wx:if="{{customer.wechat_bound}}" class="detail-call" bindtap="unbindWechat">解除微信绑定</button>
     </view>

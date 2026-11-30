@@ -1,0 +1,52 @@
+@import "../../../staff.wxss";
+.agent-page{padding-bottom:40rpx}
+.agent-page.has-composer{padding-bottom:230rpx}
+.agent-hero{margin:0 -28rpx 24rpx;padding:32rpx;background:#171717;color:#fff}
+.agent-pet{margin-top:9rpx;font-size:46rpx;font-weight:750}
+.agent-sub{margin-top:10rpx;color:#bdbdb9;font-size:21rpx;line-height:1.5}
+.agent-warning{margin-bottom:18rpx;padding:17rpx 18rpx;border-left:5rpx solid #8a4b24;background:#f7eee7;color:#6b4423;font-size:21rpx;line-height:1.55}
+.identity-card{background:#fff;border:1rpx solid #d8d8d4}
+.identity-row{display:flex;justify-content:space-between;gap:16rpx;padding:20rpx 22rpx;border-bottom:1rpx solid #dedbd4;font-size:23rpx}
+.identity-row:last-child{border-bottom:0}
+.identity-label{color:#66625d;letter-spacing:2rpx}
+.identity-value{flex:1;text-align:right;color:#171717;font-weight:650}
+.lock-button,.send-button,.confirm-button,.voice-button{height:88rpx;margin:18rpx 0 0;border:0;border-radius:0;background:#171717;color:#fff;font-size:24rpx;font-weight:700;line-height:88rpx}
+.lock-button::after,.send-button::after,.confirm-button::after,.voice-button::after,.dismiss-button::after{border:0}
+.lock-button[disabled],.send-button[disabled],.confirm-button[disabled],.voice-button[disabled]{background:#b6b6b1;color:#eee}
+.locked-note,.confirmed-note{margin-top:16rpx;padding:18rpx;border-left:5rpx solid #1d4d3a;background:#edf4f0;color:#355849;font-size:20rpx;line-height:1.6}
+.thread{margin-top:28rpx}
+.bubble{margin-bottom:16rpx;padding:20rpx 22rpx;background:#fff;border:1rpx solid #d8d8d4;font-size:23rpx;line-height:1.65;white-space:pre-wrap}
+.bubble.user{background:#171717;color:#fff;border-color:#171717}
+.bubble-meta{margin-bottom:8rpx;color:#8a8a8a;font-size:18rpx;letter-spacing:1rpx}
+.bubble.user .bubble-meta{color:#bdbdb9}
+.draft-card{margin:8rpx 0 22rpx;background:#fff;border:1rpx solid #171717}
+.draft-head{display:flex;justify-content:space-between;padding:18rpx 20rpx;border-bottom:1rpx solid #dedbd4;font-size:21rpx;font-weight:700}
+.draft-field{padding:18rpx 20rpx;border-bottom:1rpx solid #dedbd4}
+.draft-label{margin-bottom:8rpx;color:#1d4d3a;font-size:20rpx;font-weight:700;letter-spacing:2rpx}
+.draft-field textarea,.draft-field input{width:100%;min-height:72rpx;color:#20201f;font-size:23rpx;line-height:1.6;box-sizing:border-box}
+.drug-card{margin:0 16rpx 16rpx;padding:8rpx 0;border:1rpx solid #d8d8d4}
+.drug-title{padding:14rpx 16rpx 0;font-size:22rpx;font-weight:700}
+.confirm-button,.dismiss-button{width:calc(100% - 40rpx);margin:16rpx 20rpx}
+.dismiss-button{height:76rpx;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:22rpx;line-height:76rpx}
+.composer{position:fixed;left:0;right:0;bottom:0;padding:16rpx 24rpx calc(16rpx + env(safe-area-inset-bottom));background:#fafafa;border-top:1rpx solid #d8d8d4;box-sizing:border-box}
+.composer textarea{width:100%;min-height:96rpx;padding:14rpx;background:#fff;border:1rpx solid #d8d8d4;box-sizing:border-box;font-size:23rpx}
+.composer-actions{display:grid;grid-template-columns:160rpx 1fr;gap:12rpx}
+.composer-actions .send-button,.composer-actions .voice-button{margin-top:12rpx}
+.visit-row{margin-bottom:12rpx;padding:22rpx 24rpx;background:#fff;border:1rpx solid #d8d8d4}
+.visit-title{font-size:28rpx;font-weight:700}
+.visit-sub{margin-top:8rpx;color:#66625d;font-size:21rpx;line-height:1.5}
+.recording-panel{padding:24rpx;background:#fff;border:1rpx solid #7c302c;text-align:center}
+.recording-label{color:#7c302c;font-size:23rpx;font-weight:700}
+.recording-time{margin:10rpx 0 16rpx;font-size:56rpx;font-variant-numeric:tabular-nums}
+.effect,.readonly{padding:16rpx 20rpx;color:#355849;font-size:21rpx;line-height:1.6;white-space:pre-wrap}
+.candidate{padding:8rpx 0 16rpx;border-top:1rpx solid #dedbd4}
+.candidate-name{padding:16rpx 20rpx 0;font-size:28rpx;font-weight:700}
+.candidate-phone,.candidate-pets{padding:6rpx 20rpx 0;color:#66625d;font-size:21rpx}
+.choices{padding:12rpx 20rpx 0}
+.choice{margin:10rpx 0;height:auto;padding:16rpx;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:21rpx;line-height:1.45;text-align:left}
+.choice.on{background:#171717;color:#fff}
+.choice::after,.pet-chip::after{border:0}
+.pet-switch{display:flex;flex-wrap:wrap;gap:8rpx;padding:12rpx 16rpx 0}
+.pet-chip{margin:0;height:64rpx;padding:0 16rpx;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:20rpx;line-height:64rpx}
+.stop-button{height:80rpx;border:0;border-radius:0;background:#7c302c;color:#fff;font-size:24rpx;line-height:80rpx}
+.stop-button::after{border:0}

@@ -1,0 +1,1848 @@
+"""员工小程序统一对话。
+
+先按电话、尾号、宠物名等检索并请人点选锁定，锁定后同一段对话可以连续办理。
+模型只产出结构化草稿。页面按钮确认后，才调用与现有开单页相同的写入逻辑。
+对话里回复「确认」不会落库。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.models import (
+    AnesthesiaOrder,
+    AnesthesiaOrderItem,
+    AuditLog,
+    Customer,
+    InventoryItem,
+    Pet,
+    Prescription,
+    PrescriptionItem,
+    SalesOrder,
+    SalesOrderItem,
+    Staff,
+    StaffAgentMessage,
+    StaffAgentSession,
+    Visit,
+)
+from app.time_utils import beijing_now, beijing_today, format_beijing
+
+
+logger = logging.getLogger(__name__)
+
+VISIT_TEXT_FIELDS = (
+    "chief_complaint",
+    "physical_exam",
+    "diagnosis",
+    "treatment_plan",
+    "notes",
+    "follow_up_note",
+)
+VISIT_FIELDS = VISIT_TEXT_FIELDS + ("follow_up_at", "vet_name", "visit_type", "visit_date")
+_VISIT_TYPE_MAP = {
+    "outpatient": "outpatient", "门诊": "outpatient",
+    "followup": "followup", "复诊": "followup", "回访": "followup",
+    "postop": "postop", "术后": "postop",
+    "vaccine": "vaccine", "疫苗": "vaccine",
+    "surgery_consult": "surgery_consult", "手术咨询": "surgery_consult",
+    "other": "other", "其他": "other",
+}
+_VISIT_TYPE_ZH = {
+    "outpatient": "门诊", "followup": "复诊", "postop": "术后",
+    "vaccine": "疫苗", "surgery_consult": "手术咨询", "other": "其他",
+}
+_CHART_KINDS = {"visit_chart", "prescription"}
+_DEFERRED = {
+    "appointment": "新建预约要校验配额和重复，这一期请仍在日历里开。",
+    "followup": "随访必须先选定模板，这一期请仍在随访页安排。",
+    "exam": "检查开单走统一开单，对话不调用那条接口。",
+    "exam_report": "检查报告仍在电脑端上传，对话不接收。",
+    "inpatient": "住院建档、换笼和出院请仍在住院页办理。",
+    "payment": "对话不收款。",
+    "refund": "对话不退款。",
+    "void": "对话不作废、不删除。",
+    "dispense": "对话不发药。",
+    "anesthesia_medication": "麻醉实际给药会扣管控库存并写台账，请在麻醉监护页操作。",
+    "materials": "病历照片和视频请仍在素材页上传。",
+}
+_CONFIRM_ONLY = re.compile(
+    r"^(确认|是的?|对的?|好的?|可以|行|ok|okay|yes|确定|同意)[。.!！\s]*$",
+    re.IGNORECASE,
+)
+_NEW_VISIT = re.compile(r"新建(?:一份)?(?:门诊)?(?:病历|病例)|新开(?:一份)?(?:病历|病例)|另开一份|再开一份")
+_FILLER = {
+    "尾号", "电话", "手机", "手机号", "号码", "宠物", "名字", "名叫", "客户", "帮我",
+    "查找", "查询", "找一下", "一下", "这个", "那个", "一只", "的", "是", "有", "吗",
+    "给我", "看看", "查一下", "找", "查",
+}
+_SPECIES_ZH = {"cat": "猫", "dog": "犬", "other": "其他"}
+_GENDER_ZH = {"male": "公", "female": "母", "unknown": "未知"}
+_STATUS_ZH = {"open": "进行中", "closed": "已结束"}
+
+STAFF_AGENT_SYSTEM = """你是宠物医院员工小程序里的对话助手。员工已经锁定了一位客户，有时也锁定了一只宠物。你只整理草稿，任何单据都还没有写入。
+
+必须遵守：
+1. 只根据员工明确说过的事实整理，禁止编造检查结果、诊断、药名、剂量、价格或客户没说过的项目。
+2. 不要更换已经锁定的客户或宠物，不要新建客户。
+3. 员工只回复「确认」「是」「好」时，drafts 必须是空数组，reply 请对方去点页面上的核对按钮。
+4. 管控药、麻醉药、精神药品不要放进 prescription 或 sales。可以放进 anesthesia_order 的计划用药。不要生成实际给药、开瓶、结束监护。
+5. 不要生成检查报告、收款、退款、发药、作废、删除。
+6. 系统这一期能办理的 kind 只有：visit_chart、prescription、anesthesia_order、anesthesia_monitor、grooming、sales、vaccine、deworming。其它诉求只在 reply 里说明还不能办，不要编一种新 kind。
+7. 病历要分开填主诉、体格检查、诊断、治疗计划、备注。没说到的栏目留空字符串。员工明确说新建病历时，visit_chart 里 create_new 设为 true。
+8. reply 用简短中文，不要写客户电话、住址或证件号，不要使用 Markdown。
+9. 只输出一个 JSON 对象。
+
+JSON：
+{"reply":"","drafts":[]}
+
+drafts 里每一项的形状：
+visit_chart：{"kind":"visit_chart","create_new":false,"chief_complaint":"","physical_exam":"","diagnosis":"","treatment_plan":"","notes":"","follow_up_note":"","follow_up_at":"","visit_type":"","vet_name":""}
+prescription：{"kind":"prescription","notes":"","items":[{"drug_name":"","route":"","dose_amount":0,"dose_unit":"","times_per_day":0,"duration_days":"","instructions":"","quantity_num":0,"quantity_unit":""}]}
+anesthesia_order：{"kind":"anesthesia_order","vet_name":"","asa_grade":"","notes":"","items":[{"drug_name":"","route":"","concentration":"","dose_amount":0,"dose_unit":"","total_qty":0,"total_unit":"","unit_price":0,"note":""}]}
+anesthesia_monitor：{"kind":"anesthesia_monitor","procedure":"","anesthetist":"","surgeon":"","asa_grade":"","agent":"","weight_kg":0}
+grooming：{"kind":"grooming","groomer_name":"","assistant_name":"","notes":"","skin_condition":"","behavior_note":"","items":[{"name":"","quantity":1,"unit_price":0}]}
+sales：{"kind":"sales","notes":"","items":[{"name":"","quantity":1,"unit_price":0}]}
+vaccine：{"kind":"vaccine","name":"","vaccine_type":"","vet_name":"","dose_number":1,"batch_no":"","notes":"","is_free":false,"unit_price":0}
+deworming：{"kind":"deworming","name":"","deworm_type":"","vet_name":"","weight_kg":0,"dose":"","quantity":1,"unit_price":0,"batch_no":"","notes":""}
+"""
+
+
+class AgentDraftError(Exception):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def stored_now() -> datetime:
+    return beijing_now().astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def is_confirmation_only(text: str) -> bool:
+    return bool(_CONFIRM_ONLY.match((text or "").strip()))
+
+
+def can_chart(user) -> bool:
+    return (getattr(user, "role", "") or "") == "superadmin" or (
+        getattr(user, "mobile_role", "") or "auto"
+    ).strip() == "doctor"
+
+
+def mask_phone(phone: str) -> str:
+    text = (phone or "").strip()
+    if len(text) < 7:
+        return text
+    return text[:3] + "****" + text[-4:]
+
+
+def _plain(value: Any, limit: int = 12000) -> str:
+    text = str(value or "").strip().replace("**", "").replace("__", "")
+    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text[:limit].strip()
+
+
+def _trim_num(value: float) -> str:
+    rounded = round(float(value), 4)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return str(int(round(rounded)))
+    return f"{rounded:g}"
+
+
+def _positive_float(value: Any, label: str, upper: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise AgentDraftError(f"{label}不是有效数字")
+    if number <= 0 or number > upper:
+        raise AgentDraftError(f"{label}超出可接受范围")
+    return round(number, 4)
+
+
+def _nonnegative_float(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number < 0 or number > 1000000:
+        raise AgentDraftError("金额或数量超出可接受范围")
+    return round(number, 4)
+
+
+def _controlled_labels(item: InventoryItem) -> list[str]:
+    labels = [item.name or ""]
+    raw = (item.aliases or "").strip()
+    extra: list[Any] = []
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = []
+        if isinstance(parsed, list):
+            extra = parsed
+    elif raw:
+        extra = [part.strip() for part in raw.replace("，", ",").split(",")]
+    labels.extend(str(part) for part in extra)
+    return [label.strip() for label in labels if label and len(label.strip()) >= 2]
+
+
+def controlled_drug_match(db: Session, drug_name: str) -> str | None:
+    spoken = (drug_name or "").strip()
+    if len(spoken) < 2:
+        return None
+    spoken_fold = spoken.casefold()
+    rows = db.query(InventoryItem).filter(InventoryItem.is_controlled == True).all()  # noqa: E712
+    for item in rows:
+        for label in _controlled_labels(item):
+            folded = label.casefold()
+            if spoken_fold == folded or spoken_fold in folded or folded in spoken_fold:
+                return (item.name or label)[:120]
+    return None
+
+
+def clean_prescription_items(db: Session, items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list) or not items:
+        raise AgentDraftError("没有可保存的药品，请先在草稿里写清药名和用法")
+    if len(items) > 10:
+        raise AgentDraftError("一张处方草稿最多 10 个药")
+    cleaned: list[dict[str, Any]] = []
+    for index, raw in enumerate(items, 1):
+        if not isinstance(raw, dict):
+            raise AgentDraftError(f"第 {index} 个药的格式不正确")
+        name = _plain(raw.get("drug_name"), 120)
+        route = _plain(raw.get("route") or raw.get("drug_type"), 40)
+        dose_unit = _plain(raw.get("dose_unit"), 20)
+        duration = _plain(raw.get("duration_days"), 40)
+        instructions = _plain(raw.get("instructions"), 1000)
+        quantity_unit = _plain(raw.get("quantity_unit") or raw.get("item_unit"), 20)
+        if not name:
+            raise AgentDraftError(f"第 {index} 个药缺少药名")
+        if not route:
+            raise AgentDraftError(f"「{name}」缺少给药途径")
+        if not dose_unit:
+            raise AgentDraftError(f"「{name}」缺少剂量单位")
+        if not duration:
+            raise AgentDraftError(f"「{name}」缺少天数")
+        controlled = controlled_drug_match(db, name)
+        if controlled:
+            raise AgentDraftError(f"「{name}」匹配到管控药品「{controlled}」，不能用对话草稿，请回系统手开")
+        dose_amount = _positive_float(raw.get("dose_amount"), f"「{name}」的单次剂量", 100000)
+        times_per_day = _positive_float(raw.get("times_per_day"), f"「{name}」的每天次数", 24)
+        quantity_num = _positive_float(raw.get("quantity_num", raw.get("quantity")), f"「{name}」的数量", 10000)
+        cleaned.append({
+            "drug_name": name, "route": route, "dose_amount": dose_amount, "dose_unit": dose_unit,
+            "times_per_day": times_per_day, "duration_days": duration, "instructions": instructions,
+            "quantity_num": quantity_num, "quantity_unit": quantity_unit,
+        })
+    return cleaned
+
+
+def _loose_prescription_items(db: Session, items: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    warnings: list[str] = []
+    if not isinstance(items, list):
+        return [], ["处方草稿格式不正确，未放入待确认卡片"]
+    kept: list[dict[str, Any]] = []
+    for raw in items[:10]:
+        if not isinstance(raw, dict):
+            warnings.append("有一项药品格式不正确，已跳过")
+            continue
+        try:
+            kept.extend(clean_prescription_items(db, [raw]))
+        except AgentDraftError as exc:
+            warnings.append(exc.message)
+    if len(items) > 10:
+        warnings.append("超过 10 个药的部分未放入草稿")
+    return kept, warnings
+
+
+def _store_clause(column, store: str):
+    if not store:
+        return None
+    return or_(column == store, column == "", column == None)  # noqa: E711
+
+
+def _active_items(db: Session, store: str, *filters) -> list[InventoryItem]:
+    query = db.query(InventoryItem).filter(InventoryItem.is_active == True, *filters)  # noqa: E712
+    clause = _store_clause(InventoryItem.store, store)
+    if clause is not None:
+        query = query.filter(clause)
+    return query.order_by(InventoryItem.name.asc(), InventoryItem.id.asc()).all()
+
+
+def _match_named(spoken: str, rows: list[InventoryItem]) -> InventoryItem | None:
+    text = (spoken or "").strip()
+    if len(text) < 2:
+        return None
+    folded = text.casefold()
+    hits = []
+    for row in rows:
+        name = (row.name or "").strip()
+        if not name:
+            continue
+        candidate = name.casefold()
+        if folded == candidate or folded in candidate or candidate in folded:
+            hits.append(row)
+    unique = {row.id: row for row in hits}
+    if len(unique) == 1:
+        return next(iter(unique.values()))
+    return None
+
+
+def _staff_names(db: Session, store: str, predicate) -> list[str]:
+    query = db.query(Staff).filter(Staff.status.in_(["active", "probation"]))
+    clause = _store_clause(Staff.store, store)
+    if clause is not None:
+        query = query.filter(clause)
+    names = []
+    for row in query.order_by(Staff.name.asc()).all():
+        name = (row.name or "").strip()
+        if name and predicate(row) and name not in names:
+            names.append(name)
+    return names
+
+
+def grooming_names(db: Session, store: str) -> list[str]:
+    return _staff_names(
+        db, store, lambda row: row.position in ("助理", "美容师", "合伙人"),
+    )
+
+
+def vet_names(db: Session, store: str) -> list[str]:
+    return _staff_names(
+        db, store, lambda row: "医" in (row.position or "") or row.position == "合伙人",
+    )
+
+
+def load_catalog(db: Session, store: str) -> dict[str, Any]:
+    grooming = _active_items(db, store, InventoryItem.category == "grooming")
+    goods = _active_items(db, store, InventoryItem.category.in_(["product", "consumable"]))
+    vaccines = _active_items(db, store, InventoryItem.category == "vaccine")
+    deworm = _active_items(db, store, InventoryItem.category == "antiparasitic")
+    anesthesia = _active_items(
+        db, store,
+        or_(
+            InventoryItem.is_controlled == True,  # noqa: E712
+            InventoryItem.subcategory == "controlled",
+            InventoryItem.name.ilike("%麻%"),
+            InventoryItem.order_type == "anesthesia",
+        ),
+    )
+    return {
+        "grooming": grooming, "goods": goods, "vaccines": vaccines,
+        "deworm": deworm, "anesthesia": anesthesia,
+        "groomers": grooming_names(db, store), "vets": vet_names(db, store),
+    }
+
+
+def _names_for_prompt(rows: list[InventoryItem], limit: int = 40) -> list[str]:
+    return [row.name for row in rows[:limit] if row.name]
+
+
+def search_tokens(text: str) -> list[str]:
+    raw = (text or "").strip()
+    digits = re.findall(r"\d{2,}", raw)
+    words = []
+    for piece in re.split(r"[\s,，。；;、/]+", re.sub(r"\d+", " ", raw)):
+        word = piece.strip()
+        if not word or word in _FILLER:
+            continue
+        for filler in sorted(_FILLER, key=len, reverse=True):
+            if word.startswith(filler) and len(word) > len(filler):
+                word = word[len(filler):]
+        if len(word) >= 2 and word not in _FILLER:
+            words.append(word)
+    tokens: list[str] = []
+    for token in digits + words:
+        if token not in tokens:
+            tokens.append(token)
+    return tokens[:4]
+
+
+def search_customers(db: Session, store: str, text: str) -> list[dict[str, Any]]:
+    tokens = search_tokens(text)
+    if not tokens:
+        return []
+    query = db.query(Customer)
+    if store:
+        query = query.filter(Customer.id.in_(
+            db.query(Pet.customer_id).filter(or_(Pet.store == store, Pet.store == "", Pet.store == None))  # noqa: E711
+        ))
+    for token in tokens:
+        owner_ids = db.query(Pet.customer_id).filter(or_(
+            Pet.name.ilike(f"%{token}%"),
+            Pet.medical_record_no.ilike(f"%{token}%"),
+            Pet.breed.ilike(f"%{token}%"),
+            Pet.color_pattern.ilike(f"%{token}%"),
+        ))
+        if store:
+            owner_ids = owner_ids.filter(or_(Pet.store == store, Pet.store == "", Pet.store == None))  # noqa: E711
+        query = query.filter(or_(
+            Customer.name.ilike(f"%{token}%"),
+            Customer.phone.ilike(f"%{token}%"),
+            Customer.phones_extra.ilike(f"%{token}%"),
+            Customer.id.in_(owner_ids),
+        ))
+    rows = query.order_by(Customer.updated_at.desc(), Customer.id.desc()).limit(20).all()
+    cards = []
+    for customer in rows:
+        pets_q = db.query(Pet).filter(Pet.customer_id == customer.id)
+        if store:
+            pets_q = pets_q.filter(or_(Pet.store == store, Pet.store == "", Pet.store == None))  # noqa: E711
+        pets = []
+        for pet in pets_q.order_by(Pet.id.asc()).all():
+            pets.append({
+                "id": pet.id,
+                "name": pet.name or "未命名",
+                "species": _SPECIES_ZH.get(pet.species or "", pet.species or ""),
+                "breed": pet.breed or "",
+            })
+        cards.append({
+            "customer_id": customer.id,
+            "customer_name": customer.name or "未命名客户",
+            "phone_masked": mask_phone(customer.phone or ""),
+            "pets": pets,
+        })
+    return cards
+
+
+def open_visits_for_pet(db: Session, pet: Pet, store: str) -> list[Visit]:
+    query = db.query(Visit).filter(
+        Visit.pet_id == pet.id,
+        Visit.customer_id == pet.customer_id,
+        Visit.status != "closed",
+    )
+    clause = _store_clause(Visit.store, store)
+    if clause is not None:
+        query = query.filter(clause)
+    return query.order_by(Visit.id.desc()).all()
+
+
+def _visit_choice(visit: Visit) -> dict[str, Any]:
+    summary = _plain(visit.diagnosis or visit.chief_complaint or "未填写", 40)
+    return {
+        "id": visit.id,
+        "label": f"病历 #{visit.id} · {visit.visit_date or '未填日期'} · {summary}",
+    }
+
+
+def _spec(key: str, label: str, readonly: bool = False) -> dict[str, Any]:
+    return {"key": key, "label": label, "readonly": readonly}
+
+
+def _stock_note(item: InventoryItem, qty: float) -> tuple[str, float]:
+    if item.is_service:
+        return "服务项目，不扣库存", 0.0
+    from app.main import _billable_qty
+    billed = float(_billable_qty(item, qty))
+    unit = item.unit or ""
+    return f"将出库 { _trim_num(billed) }{unit}", billed
+
+
+def _catalog_line(item: InventoryItem, qty: float, price: float | None) -> dict[str, Any]:
+    unit_price = _nonnegative_float(item.sell_price if price is None else price)
+    note, billed = _stock_note(item, qty)
+    return {
+        "item_id": item.id,
+        "name": item.name or "",
+        "quantity": qty,
+        "unit_price": unit_price,
+        "unit": item.unit or "",
+        "subtotal": round(qty * unit_price, 2),
+        "is_service": bool(item.is_service),
+        "stock_note": note,
+        "deduct_qty": billed,
+    }
+
+
+def wants_new_visit(text: str) -> bool:
+    return bool(_NEW_VISIT.search(text or ""))
+
+
+def _date_or_today(value: str) -> str:
+    text = _plain(value, 20)
+    if not text:
+        return beijing_today().isoformat()
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise AgentDraftError("日期需要写成 YYYY-MM-DD")
+    return text
+
+
+def _optional_date(value: str) -> str:
+    text = _plain(value, 20)
+    if not text:
+        return ""
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise AgentDraftError("日期需要写成 YYYY-MM-DD")
+    return text
+
+
+class TurnContext:
+    def __init__(self, db, user, session, customer, pet, catalog, doctor_text, opens):
+        self.db = db
+        self.user = user
+        self.session = session
+        self.customer = customer
+        self.pet = pet
+        self.catalog = catalog
+        self.doctor_text = doctor_text
+        self.opens = opens
+        self.store = (getattr(user, "store", "") or "").strip()
+        self.actor = (getattr(user, "display_name", "") or getattr(user, "username", "") or "")[:80]
+        self.username = (getattr(user, "username", "") or "")[:80]
+
+
+def _base_proposal(kind: str, title: str, effect: str, confirm_label: str) -> dict[str, Any]:
+    return {
+        "kind": kind, "title": title, "effect": effect, "confirm_label": confirm_label,
+        "fields": {}, "field_specs": [], "items": [], "item_specs": [],
+        "choices": [], "visit_id": None, "create_new": False,
+    }
+
+
+def _visit_mode(ctx: TurnContext, create_new: bool) -> tuple[bool, list[dict], int | None, str]:
+    if create_new or wants_new_visit(ctx.doctor_text):
+        return True, [], None, "确认后将新建一份门诊病历，并写入下方主诉、体格检查、诊断、治疗计划和备注。不会结束病历，也不会收款。"
+    if len(ctx.opens) == 1:
+        visit = ctx.opens[0]
+        return False, [], visit.id, (
+            f"确认后写入未结束病历 #{visit.id} 的主诉、体格检查、诊断、治疗计划、备注和回访备注。"
+            "不会新建第二份，也不会改已结束病历。"
+        )
+    if not ctx.opens:
+        return True, [], None, "该宠物没有未结束病历。确认后将新建一份门诊病历，并写入下方字段。不会收款。"
+    selected = None
+    if ctx.session.visit_id and any(row.id == ctx.session.visit_id for row in ctx.opens):
+        selected = ctx.session.visit_id
+    return False, [_visit_choice(row) for row in ctx.opens], selected, (
+        "该宠物有多份未结束病历，请先点选一份。确认后只写入点中的那一份。"
+        "不会自动挑一份，也不会改已结束病历。若要另开，请在对话里说明新建病历。"
+    )
+
+
+def prepare_visit_chart(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if not can_chart(ctx.user):
+        return None, ["写病历只开放给医生账号。"]
+    if ctx.pet is None:
+        return None, ["写病历前请先点选一只宠物。"]
+    create_new, choices, selected, effect = _visit_mode(ctx, bool(raw.get("create_new")))
+    current = next((row for row in ctx.opens if row.id == selected), None) if selected else None
+    if current is None and len(ctx.opens) == 1 and not create_new:
+        current = ctx.opens[0]
+    fields = {}
+    for field in VISIT_TEXT_FIELDS:
+        incoming = _plain(raw.get(field))
+        if incoming:
+            fields[field] = incoming
+        elif current is not None:
+            fields[field] = str(getattr(current, field) or "")
+        else:
+            fields[field] = ""
+    visit_type = _VISIT_TYPE_MAP.get(_plain(raw.get("visit_type"), 40), "")
+    if not visit_type:
+        visit_type = (current.visit_type if current else "") or "outpatient"
+    visit_date = _plain(raw.get("visit_date"), 20) or (current.visit_date if current else "") or beijing_today().isoformat()
+    vet_name = _plain(raw.get("vet_name"), 80) or (current.vet_name if current else "") or ctx.actor
+    follow_at = _plain(raw.get("follow_up_at"), 20)
+    if not follow_at and current is not None:
+        follow_at = current.follow_up_at or ""
+    fields.update({
+        "follow_up_at": follow_at, "vet_name": vet_name,
+        "visit_type": visit_type, "visit_date": visit_date,
+    })
+    if not any(fields.get(field) for field in VISIT_TEXT_FIELDS):
+        return None, []
+    proposal = _base_proposal("visit_chart", "病历", effect, "确认写入病历" if not create_new else "确认新建门诊病历")
+    proposal["fields"] = fields
+    proposal["field_specs"] = [
+        _spec("chief_complaint", "主诉"), _spec("physical_exam", "体格检查"),
+        _spec("diagnosis", "诊断"), _spec("treatment_plan", "治疗计划"),
+        _spec("notes", "备注"), _spec("follow_up_note", "回访备注"),
+        _spec("follow_up_at", "回访日期"), _spec("vet_name", "医生"),
+        _spec("visit_type", "病历类型"), _spec("visit_date", "就诊日期"),
+    ]
+    proposal["choices"] = choices
+    proposal["visit_id"] = selected
+    proposal["create_new"] = create_new
+    return proposal, []
+
+
+def _prescription_visit_plan(ctx: TurnContext) -> tuple[list[dict], int | None, str]:
+    """处方是草稿：一份未结束就挂上，多份必须点选，没有则不挂，也不新建病历。"""
+    if len(ctx.opens) == 1:
+        visit = ctx.opens[0]
+        return [], visit.id, f"将挂到未结束病历 #{visit.id}。不会因此新建病历。"
+    if not ctx.opens:
+        return [], None, "该宠物没有未结束病历，这份草稿不挂病历，也不会因此新建病历。"
+    selected = None
+    if ctx.session.visit_id and any(row.id == ctx.session.visit_id for row in ctx.opens):
+        selected = ctx.session.visit_id
+    hint = "该宠物有多份未结束病历，请点选要挂上的一份。"
+    if selected:
+        hint += f"已从病历进入，预选病历 #{selected}。"
+    hint += "不点选不能保存。这是草稿，不会新建病历。"
+    return [_visit_choice(row) for row in ctx.opens], selected, hint
+
+
+def prepare_prescription(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if not can_chart(ctx.user):
+        return None, ["开处方草稿只开放给医生账号。"]
+    if ctx.pet is None:
+        return None, ["开处方前请先点选一只宠物。"]
+    items, warnings = _loose_prescription_items(ctx.db, raw.get("items"))
+    if not items:
+        return None, warnings
+    choices, selected, visit_hint = _prescription_visit_plan(ctx)
+    proposal = _base_proposal(
+        "prescription", "处方草稿",
+        "确认后只保存处方草稿：不绑定库存，不扣库存，不生成收费单，不发药。管控药不能保存。正式开具请走统一开单。"
+        + visit_hint,
+        "确认保存处方草稿",
+    )
+    proposal["fields"] = {"notes": _plain(raw.get("notes"), 2000)}
+    proposal["field_specs"] = [_spec("notes", "整方备注")]
+    proposal["items"] = items
+    proposal["item_specs"] = [
+        _spec("drug_name", "药名"), _spec("route", "途径"), _spec("dose_amount", "单次剂量"),
+        _spec("dose_unit", "剂量单位"), _spec("times_per_day", "每天几次"), _spec("duration_days", "天数"),
+        _spec("instructions", "客户可见用法"), _spec("quantity_num", "数量"), _spec("quantity_unit", "数量单位"),
+    ]
+    proposal["choices"] = choices
+    proposal["visit_id"] = selected
+    proposal["create_new"] = False
+    return proposal, warnings
+
+
+def prepare_anesthesia_order(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.pet is None:
+        return None, ["开麻醉单前请先点选一只宠物。"]
+    warnings = []
+    items = []
+    for row in (raw.get("items") or [])[:10]:
+        if not isinstance(row, dict):
+            continue
+        name = _plain(row.get("drug_name") or row.get("name"), 120)
+        if not name:
+            continue
+        matched = _match_named(name, ctx.catalog["anesthesia"])
+        price = row.get("unit_price")
+        unit_price = _nonnegative_float(matched.sell_price if matched is not None and price in (None, "") else price)
+        qty = _nonnegative_float(row.get("total_qty") or 1, 1)
+        if qty <= 0:
+            qty = 1
+        items.append({
+            "item_id": matched.id if matched else None,
+            "drug_name": (matched.name if matched else name),
+            "route": _plain(row.get("route") or "IV", 20) or "IV",
+            "concentration": _plain(row.get("concentration"), 40),
+            "dose_amount": _nonnegative_float(row.get("dose_amount")),
+            "dose_unit": _plain(row.get("dose_unit") or "mg", 20) or "mg",
+            "total_qty": qty,
+            "total_unit": _plain(row.get("total_unit") or (matched.unit if matched else ""), 20),
+            "unit_price": unit_price,
+            "subtotal": round(unit_price * qty, 2),
+            "is_service": bool(matched.is_service) if matched else False,
+            "note": _plain(row.get("note"), 200),
+            "stock_note": "计划用药，不扣库存、不写管控台账",
+        })
+    if not items:
+        return None, warnings or ["没有识别到麻醉药品，未生成麻醉单草稿。"]
+    vet = _plain(raw.get("vet_name"), 80)
+    if vet not in set(ctx.catalog["vets"]):
+        vet = ctx.actor if ctx.actor in set(ctx.catalog["vets"]) else ""
+        if not vet:
+            warnings.append("麻醉医师需要从当前门店在职医生里选择，确认前请在草稿里填写。")
+    create_new, choices, selected, _visit_effect = _visit_mode(ctx, False)
+    if create_new:
+        choices, selected = [], None
+    effect = (
+        "确认后麻醉单状态为已开具，库存模式为监护：不扣库存、不发药、不写管控台账。"
+        "若点选或仅有一份未结束病历，会挂到该病历，并按后台规则同步未收款收费单"
+        "（金额大于 0 的麻醉明细会计入，该病历上其它未结清明细也会按同一规则同步）。不会自动收款。"
+        "没有指定病历时不生成收费单。"
+    )
+    proposal = _base_proposal("anesthesia_order", "麻醉单", effect, "确认开具麻醉单")
+    proposal["fields"] = {
+        "vet_name": vet,
+        "asa_grade": _plain(raw.get("asa_grade"), 10),
+        "anesth_date": beijing_today().isoformat(),
+        "start_time": _plain(raw.get("start_time"), 10),
+        "end_time": _plain(raw.get("end_time"), 10),
+        "notes": _plain(raw.get("notes"), 2000),
+    }
+    proposal["field_specs"] = [
+        _spec("vet_name", "麻醉医师"), _spec("asa_grade", "ASA 分级"),
+        _spec("anesth_date", "日期"), _spec("start_time", "开始时间"),
+        _spec("end_time", "结束时间"), _spec("notes", "备注"),
+    ]
+    proposal["items"] = items
+    proposal["item_specs"] = [
+        _spec("drug_name", "药品", True), _spec("route", "途径"), _spec("concentration", "浓度"),
+        _spec("dose_amount", "剂量"), _spec("dose_unit", "剂量单位"),
+        _spec("total_qty", "数量"), _spec("total_unit", "数量单位"),
+        _spec("unit_price", "单价"), _spec("note", "备注"), _spec("stock_note", "库存", True),
+    ]
+    proposal["choices"] = choices
+    proposal["visit_id"] = selected
+    return proposal, warnings
+
+
+def prepare_anesthesia_monitor(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.pet is None:
+        return None, ["开麻醉监护前请先点选一只宠物。"]
+    warnings = []
+    create_new, choices, selected, _ignored = _visit_mode(ctx, False)
+    if not ctx.opens:
+        warnings.append("麻醉监护必须挂在未结束病历上。请先确认新建病历，再开监护。")
+    effect = (
+        "确认后按员工端同样逻辑开启麻醉监护：只写表头（术式、麻醉医师、术者、ASA、主麻醉药、体重），"
+        "不开瓶、不给药、不扣库存、不结束监护。若该病历已有进行中的监护单，则沿用，不新建第二张。"
+        "没有未结束病历时不能开。"
+    )
+    weight = raw.get("weight_kg")
+    proposal = _base_proposal("anesthesia_monitor", "麻醉监护", effect, "确认开启麻醉监护")
+    proposal["fields"] = {
+        "procedure": _plain(raw.get("procedure"), 200),
+        "anesthetist": _plain(raw.get("anesthetist"), 80) or ctx.actor,
+        "surgeon": _plain(raw.get("surgeon"), 80),
+        "asa_grade": _plain(raw.get("asa_grade"), 10),
+        "agent": _plain(raw.get("agent"), 80),
+        "weight_kg": "" if weight in (None, "") else str(_nonnegative_float(weight)),
+    }
+    proposal["field_specs"] = [
+        _spec("procedure", "术式"), _spec("anesthetist", "麻醉医师"), _spec("surgeon", "术者"),
+        _spec("asa_grade", "ASA 分级"), _spec("agent", "主麻醉药"), _spec("weight_kg", "体重公斤"),
+    ]
+    proposal["choices"] = choices if ctx.opens else []
+    proposal["visit_id"] = None if not ctx.opens else selected
+    proposal["create_new"] = False
+    return proposal, warnings
+
+
+def _prepare_named_lines(rows: list[InventoryItem], raw_items: Any, warnings: list[str], label: str) -> list[dict]:
+    lines = []
+    seen = set()
+    for row in (raw_items or [])[:12]:
+        if not isinstance(row, dict):
+            continue
+        name = _plain(row.get("name") or row.get("drug_name"), 120)
+        if not name:
+            continue
+        if controlled_drug_match_name(name, rows):
+            warnings.append(f"「{name}」是管控药，不能放进{label}。")
+            continue
+        matched = _match_named(name, rows)
+        if matched is None:
+            warnings.append(f"「{name}」没有唯一匹配到当前门店的{label}项目，未放入草稿。")
+            continue
+        if matched.id in seen:
+            continue
+        seen.add(matched.id)
+        price = row.get("unit_price")
+        qty = _positive_float(row.get("quantity") or 1, f"「{matched.name}」的数量", 10000)
+        lines.append(_catalog_line(matched, qty, None if price in (None, "") else price))
+    return lines
+
+
+def controlled_drug_match_name(name: str, rows: list[InventoryItem]) -> bool:
+    spoken = (name or "").strip().casefold()
+    if len(spoken) < 2:
+        return False
+    for row in rows:
+        if not row.is_controlled:
+            continue
+        for label in _controlled_labels(row):
+            folded = label.casefold()
+            if spoken == folded or spoken in folded or folded in spoken:
+                return True
+    return False
+
+
+def prepare_grooming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.pet is None:
+        return None, ["开美容单前请先点选一只宠物。"]
+    warnings: list[str] = []
+    items = _prepare_named_lines(ctx.catalog["grooming"], raw.get("items"), warnings, "美容")
+    if not items:
+        return None, warnings
+    groomer = _plain(raw.get("groomer_name"), 80)
+    if groomer not in set(ctx.catalog["groomers"]):
+        groomer = ctx.actor if ctx.actor in set(ctx.catalog["groomers"]) else ""
+        if not groomer:
+            warnings.append("主操作人需要从当前门店在职美容师、助理或合伙人里选择。")
+    assistant = _plain(raw.get("assistant_name"), 80)
+    if assistant and assistant not in set(ctx.catalog["groomers"]):
+        warnings.append("助理不在当前门店名单里，已留空。")
+        assistant = ""
+    proposal = _base_proposal("grooming", "美容 / 洗澡单", "", "确认开美容单")
+    proposal["fields"] = {
+        "groomer_name": groomer, "assistant_name": assistant,
+        "order_date": beijing_today().isoformat(),
+        "skin_condition": _plain(raw.get("skin_condition"), 200),
+        "behavior_note": _plain(raw.get("behavior_note"), 200),
+        "notes": _plain(raw.get("notes"), 2000),
+    }
+    proposal["field_specs"] = [
+        _spec("groomer_name", "主操作人"), _spec("assistant_name", "助理"),
+        _spec("order_date", "日期"), _spec("skin_condition", "皮肤情况"),
+        _spec("behavior_note", "行为备注"), _spec("notes", "备注"),
+    ]
+    proposal["items"] = items
+    proposal["item_specs"] = [
+        _spec("name", "项目", True), _spec("quantity", "数量"), _spec("unit_price", "单价"),
+        _spec("stock_note", "库存", True),
+    ]
+    _apply_quote(proposal, quote_grooming(ctx.db, items))
+    return proposal, warnings
+
+
+def prepare_sales(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    warnings: list[str] = []
+    items = _prepare_named_lines(ctx.catalog["goods"], raw.get("items"), warnings, "商品")
+    if not items:
+        return None, warnings
+    proposal = _base_proposal("sales", "商品单", "", "确认开商品单")
+    proposal["fields"] = {"order_date": beijing_today().isoformat(), "notes": _plain(raw.get("notes"), 2000)}
+    proposal["field_specs"] = [_spec("order_date", "日期"), _spec("notes", "备注")]
+    proposal["items"] = items
+    proposal["item_specs"] = [
+        _spec("name", "商品", True), _spec("quantity", "数量"), _spec("unit_price", "单价"),
+        _spec("stock_note", "库存", True),
+    ]
+    _apply_quote(proposal, quote_sales(ctx.db, items, ctx.customer.id))
+    return proposal, warnings
+
+
+_VACCINE_TYPES = {"rabies", "combo_3", "combo_6", "canine_8", "other"}
+_VACCINE_WORDS = {
+    "狂犬": "rabies", "三联": "combo_3", "六联": "combo_6", "八联": "canine_8",
+    "rabies": "rabies", "combo_3": "combo_3", "combo_6": "combo_6",
+    "canine_8": "canine_8", "other": "other",
+}
+_DEWORM_TYPES = {"external", "internal", "combo"}
+_DEWORM_WORDS = {"体外": "external", "体内": "internal", "体内外": "combo", "external": "external", "internal": "internal", "combo": "combo"}
+
+
+def _pick_vet(ctx: TurnContext, raw_name: str, warnings: list[str]) -> str:
+    name = _plain(raw_name, 80)
+    if name in set(ctx.catalog["vets"]):
+        return name
+    if ctx.actor in set(ctx.catalog["vets"]):
+        return ctx.actor
+    warnings.append("操作医生需要从当前门店在职医生里选择。")
+    return ""
+
+
+def prepare_vaccine(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.pet is None:
+        return None, ["开疫苗前请先点选一只宠物。"]
+    warnings: list[str] = []
+    name = _plain(raw.get("name") or raw.get("vaccine_name"), 120)
+    matched = _match_named(name, ctx.catalog["vaccines"]) if name else None
+    if matched is None:
+        return None, warnings + (["没有唯一匹配到当前门店的疫苗，未生成草稿。"] if name else [])
+    if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
+        return None, [f"「{matched.name}」按管控药处理，对话不开疫苗。"]
+    vaccine_type = _VACCINE_WORDS.get(_plain(raw.get("vaccine_type"), 40), "")
+    if not vaccine_type:
+        for word, code in _VACCINE_WORDS.items():
+            if word and word in (matched.name or ""):
+                vaccine_type = code
+                break
+    if vaccine_type not in _VACCINE_TYPES:
+        vaccine_type = "other"
+    price = _nonnegative_float(matched.sell_price if raw.get("unit_price") in (None, "") else raw.get("unit_price"))
+    is_free = bool(raw.get("is_free"))
+    proposal = _base_proposal("vaccine", "疫苗", "", "确认开疫苗")
+    proposal["fields"] = {
+        "item_id": matched.id, "item_name": matched.name,
+        "vet_name": _pick_vet(ctx, str(raw.get("vet_name") or ""), warnings),
+        "order_date": beijing_today().isoformat(),
+        "vaccine_type": vaccine_type,
+        "dose_number": str(max(1, int(_nonnegative_float(raw.get("dose_number") or 1) or 1))),
+        "next_due_date": "",
+        "batch_no": _plain(raw.get("batch_no"), 80),
+        "notes": _plain(raw.get("notes"), 2000),
+        "is_free": "是" if is_free else "否",
+        "unit_price": price,
+        "stock_note": f"将出库 1{matched.unit or ''}",
+    }
+    proposal["field_specs"] = [
+        _spec("item_name", "疫苗", True), _spec("vet_name", "医生"), _spec("order_date", "接种日期"),
+        _spec("vaccine_type", "类型"), _spec("dose_number", "针次"), _spec("next_due_date", "下次日期"),
+        _spec("batch_no", "批号"), _spec("unit_price", "单价"), _spec("is_free", "免费"),
+        _spec("stock_note", "库存", True), _spec("notes", "备注"),
+    ]
+    _apply_quote(proposal, quote_vaccine(ctx.db, proposal["fields"]))
+    return proposal, warnings
+
+
+def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.pet is None:
+        return None, ["开驱虫前请先点选一只宠物。"]
+    warnings: list[str] = []
+    name = _plain(raw.get("name") or raw.get("product_name"), 120)
+    matched = _match_named(name, ctx.catalog["deworm"]) if name else None
+    if matched is None:
+        return None, warnings + (["没有唯一匹配到当前门店的驱虫药，未生成草稿。"] if name else [])
+    if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
+        return None, [f"「{matched.name}」按管控药处理，对话不开驱虫。"]
+    deworm_type = _DEWORM_WORDS.get(_plain(raw.get("deworm_type"), 40), "external")
+    if deworm_type not in _DEWORM_TYPES:
+        deworm_type = "external"
+    qty = _positive_float(raw.get("quantity") or 1, "驱虫数量", 10000)
+    price = _nonnegative_float(matched.sell_price if raw.get("unit_price") in (None, "") else raw.get("unit_price"))
+    weight = raw.get("weight_kg")
+    proposal = _base_proposal("deworming", "驱虫", "", "确认开驱虫")
+    proposal["fields"] = {
+        "item_id": matched.id, "item_name": matched.name,
+        "vet_name": _pick_vet(ctx, str(raw.get("vet_name") or ""), warnings),
+        "order_date": beijing_today().isoformat(),
+        "deworm_type": deworm_type,
+        "weight_kg": "" if weight in (None, "") else str(_nonnegative_float(weight)),
+        "dose": _plain(raw.get("dose"), 80),
+        "quantity": qty,
+        "unit_price": price,
+        "next_due_date": "",
+        "batch_no": _plain(raw.get("batch_no"), 80),
+        "notes": _plain(raw.get("notes"), 2000),
+        "stock_note": "",
+    }
+    proposal["field_specs"] = [
+        _spec("item_name", "驱虫药", True), _spec("vet_name", "医生"), _spec("order_date", "日期"),
+        _spec("deworm_type", "类型"), _spec("weight_kg", "体重公斤"), _spec("dose", "剂量说明"),
+        _spec("quantity", "数量"), _spec("unit_price", "单价"), _spec("next_due_date", "下次日期"),
+        _spec("batch_no", "批号"), _spec("stock_note", "库存", True), _spec("notes", "备注"),
+    ]
+    _apply_quote(proposal, quote_deworming(ctx.db, proposal["fields"]))
+    return proposal, warnings
+
+
+PREPARERS = {
+    "visit_chart": prepare_visit_chart,
+    "prescription": prepare_prescription,
+    "anesthesia_order": prepare_anesthesia_order,
+    "anesthesia_monitor": prepare_anesthesia_monitor,
+    "grooming": prepare_grooming,
+    "sales": prepare_sales,
+    "vaccine": prepare_vaccine,
+    "deworming": prepare_deworming,
+}
+
+
+def _history_for_model(rows: list[StaffAgentMessage]) -> list[dict[str, str]]:
+    history = []
+    for row in rows[-12:]:
+        if row.role not in {"user", "assistant"}:
+            continue
+        content = _plain(row.content, 1500)
+        if content:
+            history.append({"role": row.role, "content": content})
+        if row.proposal_kind and row.proposal_kind != "lookup" and row.proposal_status == "pending":
+            history.append({"role": "assistant", "content": f"（页面上有一份尚未确认的{row.proposal_kind}草稿）"})
+    return history
+
+
+def _normalize_drafts(data: dict) -> list[dict]:
+    drafts = data.get("drafts")
+    if not isinstance(drafts, list):
+        drafts = []
+    if isinstance(data.get("visit_draft"), dict):
+        drafts.append({"kind": "visit_chart", **data["visit_draft"]})
+    if isinstance(data.get("prescription_draft"), dict):
+        drafts.append({"kind": "prescription", **data["prescription_draft"]})
+    cleaned = []
+    for row in drafts:
+        if isinstance(row, dict) and row.get("kind"):
+            cleaned.append(row)
+    return cleaned[:6]
+
+
+async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMessage]) -> dict[str, Any]:
+    from app.services.report_llm import generate_json_object, report_llm_configured, report_text_client_model
+
+    if not report_llm_configured():
+        raise AgentDraftError("服务器尚未配置整理模型，本次没有写入任何单据。", 503)
+    client, model, _provider, is_reasoner = report_text_client_model()
+    pet = ctx.pet
+    opens = [{"id": row.id, "date": row.visit_date or "", "diagnosis": _plain(row.diagnosis or row.chief_complaint, 80)} for row in ctx.opens]
+    payload = {
+        "locked": {
+            "customer_name": ctx.customer.name or "",
+            "pet_name": pet.name if pet else "",
+            "species": _SPECIES_ZH.get(pet.species or "", "") if pet else "",
+            "breed": pet.breed if pet else "",
+            "open_visits": opens,
+        },
+        "catalog_names": {
+            "grooming": _names_for_prompt(ctx.catalog["grooming"]),
+            "goods": _names_for_prompt(ctx.catalog["goods"]),
+            "vaccines": _names_for_prompt(ctx.catalog["vaccines"]),
+            "deworming": _names_for_prompt(ctx.catalog["deworm"]),
+            "anesthesia": _names_for_prompt(ctx.catalog["anesthesia"]),
+            "groomers": ctx.catalog["groomers"][:20],
+            "vets": ctx.catalog["vets"][:20],
+        },
+        "allowed_kinds": list(PREPARERS),
+        "history": _history_for_model(history),
+        "staff_message": _plain(ctx.doctor_text, 4000),
+    }
+    data, _raw, error = await generate_json_object(
+        client=client, model=model,
+        messages=[
+            {"role": "system", "content": STAFF_AGENT_SYSTEM},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        temperature=0.1,
+        max_tokens=8000 if is_reasoner else 3200,
+        task="staff_agent",
+    )
+    if data is None:
+        raise AgentDraftError(f"{error or '模型没有生成可用草稿'}。没有任何单据被写入。", 502)
+    reply = _plain(data.get("reply"), 2000) or "草稿已整理，请在页面上核对后再确认。"
+    proposals = []
+    warnings: list[str] = []
+    for raw in _normalize_drafts(data):
+        kind = str(raw.get("kind") or "").strip()
+        if kind in _DEFERRED:
+            warnings.append(_DEFERRED[kind])
+            continue
+        preparer = PREPARERS.get(kind)
+        if preparer is None:
+            warnings.append(f"「{kind}」这一期还不能在对话里办理。")
+            continue
+        proposal, extra = preparer(ctx, raw)
+        warnings.extend(extra)
+        if proposal:
+            proposals.append(proposal)
+    for warning in warnings:
+        if warning and warning not in reply:
+            reply = f"{reply}\n{warning}".strip()
+    if proposals:
+        suffix = "草稿在下方。请核对客户、宠物、项目、数量和价格，点页面上的确认才会写入。对话里回复确认不会保存。"
+        if suffix not in reply:
+            reply = f"{reply}\n{suffix}".strip()
+    return {"reply": reply, "proposals": proposals}
+
+
+def recent_messages(db: Session, session: StaffAgentSession) -> list[StaffAgentMessage]:
+    return db.query(StaffAgentMessage).filter(
+        StaffAgentMessage.session_id == session.id,
+    ).order_by(StaffAgentMessage.id.asc()).all()
+
+
+def _touch(session: StaffAgentSession) -> None:
+    session.updated_at = stored_now()
+
+
+def ensure_session(db: Session, username: str) -> StaffAgentSession:
+    row = db.query(StaffAgentSession).filter(
+        StaffAgentSession.created_by == username[:80],
+        StaffAgentSession.status == "open",
+    ).order_by(StaffAgentSession.id.desc()).first()
+    if row:
+        return row
+    now = stored_now()
+    row = StaffAgentSession(
+        status="open", created_by=username[:80], created_at=now, updated_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def _add_message(db, session, *, role, content, proposal_kind="", proposal_status="", proposal=None) -> StaffAgentMessage:
+    row = StaffAgentMessage(
+        session_id=session.id, role=role, content=_plain(content, 4000),
+        proposal_kind=proposal_kind, proposal_status=proposal_status,
+        proposal_json=json.dumps(proposal, ensure_ascii=False) if proposal else "",
+        created_at=stored_now(),
+    )
+    db.add(row)
+    _touch(session)
+    return row
+
+
+def dismiss_pending(db: Session, session: StaffAgentSession) -> None:
+    rows = db.query(StaffAgentMessage).filter(
+        StaffAgentMessage.session_id == session.id,
+        StaffAgentMessage.proposal_status == "pending",
+        StaffAgentMessage.proposal_kind != "lookup",
+    ).all()
+    for row in rows:
+        row.proposal_status = "dismissed"
+
+
+def lock_customer(db, session, customer: Customer, pet: Pet | None, actor: str, opens: list[Visit], chosen_visit: Visit | None) -> None:
+    dismiss_pending(db, session)
+    now = stored_now()
+    session.customer_id = customer.id
+    session.pet_id = pet.id if pet else None
+    session.locked_customer_id = customer.id
+    session.locked_pet_id = pet.id if pet else None
+    session.locked_at = now
+    session.locked_by = actor[:80]
+    if chosen_visit is not None:
+        session.visit_id = chosen_visit.id
+    elif pet is not None and len(opens) == 1:
+        session.visit_id = opens[0].id
+    else:
+        session.visit_id = None
+    _touch(session)
+    db.commit()
+
+
+def unlock_customer(db, session) -> None:
+    dismiss_pending(db, session)
+    session.customer_id = None
+    session.pet_id = None
+    session.visit_id = None
+    session.locked_customer_id = None
+    session.locked_pet_id = None
+    session.locked_at = None
+    session.locked_by = ""
+    _touch(session)
+    db.commit()
+
+
+def require_locked(session: StaffAgentSession) -> None:
+    if session.locked_at is None or not session.locked_customer_id:
+        raise AgentDraftError("请先在页面上点选并锁定客户", 400)
+
+
+def record_lookup(db, session, text: str, reply: str, candidates: list[dict]) -> None:
+    _add_message(db, session, role="user", content=text)
+    _add_message(db, session, role="assistant", content=reply)
+    if candidates:
+        _add_message(
+            db, session, role="assistant", content="",
+            proposal_kind="lookup", proposal_status="shown",
+            proposal={"kind": "lookup", "title": "请点选客户", "candidates": candidates, "confirm_label": ""},
+        )
+    db.commit()
+
+
+def record_turn(db, session, text: str, reply: str, proposals: list[dict]) -> None:
+    _add_message(db, session, role="user", content=text)
+    _add_message(db, session, role="assistant", content=reply)
+    for proposal in proposals:
+        _add_message(
+            db, session, role="assistant", content="",
+            proposal_kind=proposal["kind"], proposal_status="pending", proposal=proposal,
+        )
+    db.commit()
+
+
+def record_model_failure(db, session, text: str, message: str) -> None:
+    _add_message(db, session, role="user", content=text)
+    _add_message(db, session, role="assistant", content=message)
+    db.commit()
+
+
+def record_confirmation_refusal(db, session, text: str) -> None:
+    _add_message(db, session, role="user", content=text)
+    _add_message(
+        db, session, role="assistant",
+        content="对话里回复确认不会锁定客户，也不会写入单据。请点页面上的核对按钮。",
+    )
+    db.commit()
+
+
+def _proposal(row: StaffAgentMessage) -> dict[str, Any]:
+    if not row.proposal_json:
+        return {}
+    try:
+        data = json.loads(row.proposal_json)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _public_proposal(row: StaffAgentMessage) -> dict[str, Any] | None:
+    if not row.proposal_kind:
+        return None
+    payload = _proposal(row)
+    if row.proposal_kind == "lookup":
+        return {
+            "kind": "lookup", "title": "请点选客户", "status": row.proposal_status or "shown",
+            "candidates": payload.get("candidates") or [], "confirm_label": "",
+        }
+    proposal = {
+        "kind": row.proposal_kind,
+        "title": payload.get("title") or row.proposal_kind,
+        "status": row.proposal_status or "pending",
+        "effect": payload.get("effect") or "",
+        "confirm_label": payload.get("confirm_label") or "确认",
+        "fields": payload.get("fields") if isinstance(payload.get("fields"), dict) else {},
+        "field_specs": payload.get("field_specs") or [],
+        "items": payload.get("items") if isinstance(payload.get("items"), list) else [],
+        "item_specs": payload.get("item_specs") or [],
+        "choices": payload.get("choices") or [],
+        "visit_id": payload.get("visit_id"),
+        "create_new": bool(payload.get("create_new")),
+        "result_id": row.result_ref_id,
+    }
+    return proposal
+
+
+def public_message(row: StaffAgentMessage) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "role": row.role or "assistant",
+        "content": row.content or "",
+        "created_at": format_beijing(row.created_at) if row.created_at else "",
+        "proposal": _public_proposal(row),
+    }
+
+
+def _identity(db, session, store: str) -> dict[str, Any]:
+    customer = db.get(Customer, session.locked_customer_id) if session.locked_customer_id else None
+    pet = db.get(Pet, session.locked_pet_id) if session.locked_pet_id else None
+    pets = []
+    if customer is not None:
+        pets_q = db.query(Pet).filter(Pet.customer_id == customer.id)
+        if store:
+            pets_q = pets_q.filter(or_(Pet.store == store, Pet.store == "", Pet.store == None))  # noqa: E711
+        pets = [{
+            "id": row.id, "name": row.name or "未命名",
+            "species": _SPECIES_ZH.get(row.species or "", ""),
+            "breed": row.breed or "",
+            "selected": bool(pet and row.id == pet.id),
+        } for row in pets_q.order_by(Pet.id.asc()).all()]
+    visit = db.get(Visit, session.visit_id) if session.visit_id else None
+    open_count = len(open_visits_for_pet(db, pet, store)) if pet is not None else 0
+    return {
+        "locked": bool(session.locked_at and customer),
+        "customer_id": customer.id if customer else None,
+        "customer_name": (customer.name if customer else "") or "",
+        "phone_masked": mask_phone(customer.phone or "") if customer else "",
+        "pet_id": pet.id if pet else None,
+        "pet_name": pet.name if pet else "",
+        "pet_species": _SPECIES_ZH.get(pet.species or "", "") if pet else "",
+        "pet_breed": pet.breed if pet else "",
+        "pet_gender": _GENDER_ZH.get(pet.gender or "", "") if pet else "",
+        "pets": pets,
+        "visit_id": visit.id if visit and (visit.status or "") != "closed" else None,
+        "visit_status_label": _STATUS_ZH.get(visit.status, "") if visit else "",
+        "open_visit_count": open_count,
+    }
+
+
+def _candidate_card(db, customer: Customer, pets: list[Pet]) -> dict[str, Any]:
+    return {
+        "customer_id": customer.id,
+        "customer_name": customer.name or "未命名客户",
+        "phone_masked": mask_phone(customer.phone or ""),
+        "pets": [{
+            "id": pet.id, "name": pet.name or "未命名",
+            "species": _SPECIES_ZH.get(pet.species or "", ""),
+            "breed": pet.breed or "",
+        } for pet in pets],
+    }
+
+
+def build_state(db, session, user, *, llm_configured: bool, speech_configured: bool, focus=None, notice: str = "") -> dict[str, Any]:
+    store = (getattr(user, "store", "") or "").strip()
+    messages = db.query(StaffAgentMessage).filter(
+        StaffAgentMessage.session_id == session.id,
+    ).order_by(StaffAgentMessage.id.asc()).limit(80).all()
+    identity = _identity(db, session, store)
+    return {
+        "ok": True,
+        "llm_configured": llm_configured,
+        "speech_configured": speech_configured,
+        "locked": identity["locked"],
+        "can_chart": can_chart(user),
+        "notice": notice,
+        "focus": focus,
+        "identity": identity,
+        "hint": "锁定客户后直接说要办的事。认成哪一种单据，就给出对应草稿，点确认才写入。",
+        "messages": [public_message(row) for row in messages],
+    }
+
+
+def _message_for_confirm(db, session, message_id: int) -> tuple[StaffAgentMessage, dict]:
+    row = db.get(StaffAgentMessage, message_id)
+    if row is None or row.session_id != session.id or not row.proposal_kind or row.proposal_kind == "lookup":
+        raise AgentDraftError("找不到这份待确认草稿", 404)
+    if row.proposal_status == "dismissed":
+        raise AgentDraftError("这份草稿已经放弃", 400)
+    return row, _proposal(row)
+
+
+def _pick_visit(ctx: TurnContext, proposal: dict, requested_id: int) -> tuple[str, Visit | None]:
+    if proposal.get("create_new"):
+        return "create", None
+    opens = ctx.opens
+    if requested_id:
+        match = next((row for row in opens if row.id == int(requested_id)), None)
+        if match is None:
+            raise AgentDraftError("所选病历不是该宠物未结束的病历", 400)
+        return "use", match
+    stored = int(proposal.get("visit_id") or 0)
+    if stored:
+        match = next((row for row in opens if row.id == stored), None)
+        if match is not None:
+            return "use", match
+    if len(opens) == 1:
+        return "use", opens[0]
+    if not opens:
+        return "none", None
+    raise AgentDraftError("该宠物有多份未结束病历，请先在草稿里点选一份", 400)
+
+
+def _edited_fields(proposal: dict, incoming: dict) -> dict:
+    fields = dict(proposal.get("fields") or {})
+    if isinstance(incoming, dict):
+        for spec in proposal.get("field_specs") or []:
+            key = spec.get("key")
+            if key and not spec.get("readonly") and key in incoming:
+                fields[key] = incoming.get(key)
+            elif key and spec.get("readonly"):
+                fields[key] = (proposal.get("fields") or {}).get(key)
+    return fields
+
+
+def _edited_items(proposal: dict, incoming: Any) -> list[dict]:
+    stored = [row for row in (proposal.get("items") or []) if isinstance(row, dict)]
+    if not isinstance(incoming, list):
+        return stored
+    if len(incoming) != len(stored):
+        raise AgentDraftError("草稿里的项目数量变了，请放弃后重新说一遍")
+    editable = {spec.get("key") for spec in (proposal.get("item_specs") or []) if spec.get("key") and not spec.get("readonly")}
+    merged = []
+    for src, edit in zip(stored, incoming):
+        if not isinstance(edit, dict):
+            raise AgentDraftError("项目格式不正确")
+        row = dict(src)
+        for key in editable:
+            if key in edit:
+                row[key] = edit.get(key)
+        row["item_id"] = src.get("item_id")
+        merged.append(row)
+    return merged
+
+
+def _audit(db, action: str, username: str, detail: dict) -> None:
+    db.add(AuditLog(action=action, actor=username[:80], detail=json.dumps(detail, ensure_ascii=False)))
+
+
+def _times_label(times: float) -> str:
+    if abs(times - round(times)) < 1e-9:
+        return f"一天{int(round(times))}次"
+    return f"一天{times:g}次"
+
+
+def _outbound_note(item: InventoryItem, qty: float) -> tuple[str, float]:
+    note, billed = _stock_note(item, qty)
+    if item.single_use_pack and abs(billed - qty) > 1e-6:
+        note = f"将出库 {_trim_num(billed)}{item.unit or ''}（录入 {_trim_num(qty)}，整瓶计费向上取整）"
+    return note, billed
+
+
+def _invoice_sentence(creates: bool, *, standalone: bool = False) -> str:
+    if not creates:
+        return "按当前金额不生成收费单。不自动收款。"
+    if standalone:
+        return "将生成一张未关联病历的未收款收费单。不自动收款。"
+    return "将生成未收款收费单。不自动收款。"
+
+
+def _join_lines(lines: list[dict]) -> str:
+    return "；".join(f"{line['name']}：{line['stock_note']}" for line in lines)
+
+
+def quote_grooming(db: Session, items: list[dict]) -> dict[str, Any]:
+    lines = []
+    total = 0.0
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None:
+            raise AgentDraftError("有美容项目已经不存在")
+        qty = _positive_float(row.get("quantity") or 1, f"「{item.name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        note, billed = _outbound_note(item, qty)
+        subtotal = round(qty * price, 2)
+        total += subtotal
+        lines.append({
+            "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+            "stock_note": note, "unit_price": price, "subtotal": subtotal,
+        })
+    creates = total > 0
+    effect = "确认后按员工端美容开单写入，状态为有效。" + _join_lines(lines) + "。" + _invoice_sentence(creates)
+    return {"effect": effect, "lines": lines, "creates_invoice": creates}
+
+
+def quote_sales(db: Session, items: list[dict], customer_id: int) -> dict[str, Any]:
+    from app.main import _apply_internal_pricing, _apply_single_use_pack_billing
+
+    built = []
+    originals = []
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None or not item.is_active or item.category not in {"product", "consumable"}:
+            raise AgentDraftError("有商品不存在、已停用或不属于商品单范围")
+        if item.is_controlled:
+            raise AgentDraftError(f"「{item.name}」是管控药，不能从商品单出库")
+        qty = _positive_float(row.get("quantity") or 1, f"「{item.name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        built.append({
+            "item_id": item.id, "item_name": item.name, "quantity": qty,
+            "unit_price": price, "subtotal": round(price * qty, 2),
+        })
+        originals.append((item, qty))
+    _apply_single_use_pack_billing(db, built)
+    _apply_internal_pricing(db, built, customer_id)
+    total = round(sum(float(row["subtotal"] or 0) for row in built), 2)
+    lines = []
+    for (item, qty), priced in zip(originals, built):
+        note, billed = _outbound_note(item, qty)
+        lines.append({
+            "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+            "stock_note": note, "unit_price": priced["unit_price"], "subtotal": priced["subtotal"],
+        })
+    creates = total > 0
+    effect = (
+        "确认后按桌面销售单写入，状态为待处理，不挂病历。"
+        + _join_lines(lines) + "。"
+        + _invoice_sentence(creates, standalone=True)
+        + "服务不扣库存，整瓶计费向上取整，员工内购改成进价。"
+    )
+    return {"effect": effect, "lines": lines, "creates_invoice": creates}
+
+
+def quote_vaccine(db: Session, fields: dict) -> dict[str, Any]:
+    item = db.get(InventoryItem, int(fields.get("item_id") or 0))
+    if item is None:
+        raise AgentDraftError("疫苗已经不存在")
+    note, billed = _outbound_note(item, 1.0)
+    is_free = str(fields.get("is_free") or "") in {"是", "true", "1", "yes"}
+    price = _nonnegative_float(fields.get("unit_price"))
+    creates = (not is_free) and price > 0
+    line = {
+        "name": item.name or "", "quantity": 1.0, "deduct_qty": billed,
+        "stock_note": note, "unit_price": 0 if is_free else price, "subtotal": price if creates else 0,
+    }
+    effect = (
+        f"确认后按员工端疫苗开单写入接种记录。{item.name}：{note}。"
+        "数量固定按 1 出库，再按整瓶规则取整。"
+        + _invoice_sentence(creates)
+    )
+    return {"effect": effect, "lines": [line], "creates_invoice": creates}
+
+
+def quote_deworming(db: Session, fields: dict) -> dict[str, Any]:
+    item = db.get(InventoryItem, int(fields.get("item_id") or 0))
+    if item is None:
+        raise AgentDraftError("驱虫药已经不存在")
+    qty = _positive_float(fields.get("quantity") or 1, "驱虫数量", 10000)
+    note, billed = _outbound_note(item, qty)
+    price = _nonnegative_float(fields.get("unit_price"))
+    subtotal = round(qty * price, 2)
+    creates = subtotal > 0
+    line = {
+        "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+        "stock_note": note, "unit_price": price, "subtotal": subtotal,
+    }
+    effect = (
+        f"确认后按员工端驱虫开单写入记录。{item.name}：{note}。体重沿用页面必填。"
+        + _invoice_sentence(creates)
+    )
+    return {"effect": effect, "lines": [line], "creates_invoice": creates}
+
+
+def quote_proposal(db, ctx: TurnContext, kind: str, fields: dict, items: list[dict], proposal: dict) -> dict[str, Any]:
+    if kind == "grooming":
+        return quote_grooming(db, items)
+    if kind == "sales":
+        return quote_sales(db, items, ctx.customer.id if ctx.customer else 0)
+    if kind == "vaccine":
+        return quote_vaccine(db, fields)
+    if kind == "deworming":
+        return quote_deworming(db, fields)
+    return {"effect": proposal.get("effect") or "", "lines": [], "creates_invoice": False}
+
+
+def _apply_quote(proposal: dict, quote: dict) -> None:
+    proposal["effect"] = quote["effect"]
+    lines = quote.get("lines") or []
+    items = proposal.get("items") or []
+    if items and lines and len(items) == len(lines):
+        for row, line in zip(items, lines):
+            row["stock_note"] = line["stock_note"]
+            row["deduct_qty"] = line["deduct_qty"]
+    if lines and isinstance(proposal.get("fields"), dict) and "stock_note" in proposal["fields"]:
+        proposal["fields"]["stock_note"] = lines[0]["stock_note"]
+
+
+def _payload_parts(proposal: dict, payload: dict) -> tuple[dict, list[dict], int]:
+    fields = _edited_fields(proposal, (payload or {}).get("fields") if isinstance(payload, dict) else {})
+    items = _edited_items(proposal, (payload or {}).get("items") if isinstance(payload, dict) else None)
+    requested_visit = int((payload or {}).get("visit_id") or 0)
+    return fields, items, requested_visit
+
+
+def preview_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> dict[str, Any]:
+    """按当前字段和数量重算出库说明。不落库。"""
+    require_locked(ctx.session)
+    row, proposal = _message_for_confirm(db, ctx.session, message_id)
+    if row.proposal_status == "confirmed":
+        raise AgentDraftError("这份草稿已经写入", 400)
+    fields, items, _requested = _payload_parts(proposal, payload or {})
+    quote = quote_proposal(db, ctx, row.proposal_kind, fields, items, proposal)
+    return {
+        "ok": True, "wrote": False, "effect": quote["effect"], "lines": quote["lines"],
+        "creates_invoice": quote["creates_invoice"],
+    }
+
+
+def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> dict[str, Any]:
+    require_locked(ctx.session)
+    if ctx.customer is None:
+        raise AgentDraftError("锁定的客户已经不存在", 400)
+    row, proposal = _message_for_confirm(db, ctx.session, message_id)
+    if row.proposal_status == "confirmed" and row.result_ref_id:
+        return {"ok": True, "message": "这份草稿已经写入", "result_id": row.result_ref_id, "already": True}
+    kind = row.proposal_kind
+    if kind in _CHART_KINDS and not can_chart(ctx.user):
+        raise AgentDraftError("仅医生账号可以写入病历和处方草稿", 403)
+    if kind in {"visit_chart", "prescription", "anesthesia_order", "anesthesia_monitor", "grooming", "vaccine", "deworming"} and ctx.pet is None:
+        raise AgentDraftError("请先点选一只宠物", 400)
+    fields, items, requested_visit = _payload_parts(proposal, payload or {})
+    quote = quote_proposal(db, ctx, kind, fields, items, proposal)
+    _apply_quote({"items": items, "fields": fields, "effect": proposal.get("effect")}, quote)
+    proposal["effect"] = quote["effect"]
+    if items and quote["lines"] and len(items) == len(quote["lines"]):
+        proposal["items"] = items
+    if isinstance(proposal.get("fields"), dict) and quote["lines"] and "stock_note" in proposal["fields"]:
+        proposal["fields"]["stock_note"] = quote["lines"][0]["stock_note"]
+        fields["stock_note"] = quote["lines"][0]["stock_note"]
+    handler = _CONFIRMERS.get(kind)
+    if handler is None:
+        raise AgentDraftError("这一种单据这一期还不能确认写入", 400)
+    result = handler(db, ctx, proposal, fields, items, requested_visit)
+    row.proposal_status = "confirmed"
+    row.result_ref_id = result.get("result_id")
+    row.proposal_json = json.dumps(proposal, ensure_ascii=False)
+    _touch(ctx.session)
+    _audit(db, f"staff_miniapp_agent_confirm_{kind}", ctx.username, {
+        "session_id": ctx.session.id, "message_id": row.id,
+        "customer_id": ctx.customer.id, "pet_id": ctx.pet.id if ctx.pet else None,
+        "result_id": result.get("result_id"), "kind": kind,
+    })
+    db.commit()
+    result.update({
+        "ok": True, "already": False, "wrote": True,
+        "effect": quote["effect"], "lines": quote["lines"],
+        "creates_invoice": quote["creates_invoice"],
+    })
+    return result
+
+
+def _confirm_visit(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    mode, visit = _pick_visit(ctx, proposal, requested_visit)
+    cleaned = {field: _plain(fields.get(field)) for field in VISIT_FIELDS}
+    cleaned["visit_type"] = _VISIT_TYPE_MAP.get(cleaned["visit_type"], cleaned["visit_type"] or "outpatient")
+    if cleaned["visit_type"] not in _VISIT_TYPE_MAP.values() and cleaned["visit_type"] not in _VISIT_TYPE_ZH:
+        cleaned["visit_type"] = "outpatient"
+    cleaned["visit_date"] = _date_or_today(cleaned["visit_date"])
+    cleaned["follow_up_at"] = _optional_date(cleaned["follow_up_at"])
+    if not cleaned["vet_name"]:
+        cleaned["vet_name"] = ctx.actor
+    if mode == "create" or (mode == "none"):
+        visit = Visit(
+            customer_id=ctx.customer.id, pet_id=ctx.pet.id,
+            visit_date=cleaned["visit_date"], visit_type=cleaned["visit_type"] or "outpatient",
+            chief_complaint=cleaned["chief_complaint"], physical_exam=cleaned["physical_exam"],
+            diagnosis=cleaned["diagnosis"], treatment_plan=cleaned["treatment_plan"],
+            notes=cleaned["notes"], follow_up_note=cleaned["follow_up_note"],
+            follow_up_at=cleaned["follow_up_at"], vet_name=cleaned["vet_name"][:80],
+            store=(ctx.pet.store or ctx.store or "")[:40],
+            status="open", created_by=ctx.username, created_at=stored_now(),
+        )
+        db.add(visit)
+        db.flush()
+        ctx.session.visit_id = visit.id
+        created = True
+    else:
+        if visit is None or (visit.status or "") == "closed":
+            raise AgentDraftError("只能写入未结束病历", 403)
+        if visit.pet_id != ctx.pet.id or visit.customer_id != ctx.customer.id:
+            raise AgentDraftError("这份病历不属于当前锁定的客户和宠物", 409)
+        for field in VISIT_TEXT_FIELDS + ("follow_up_at", "vet_name", "visit_type", "visit_date"):
+            setattr(visit, field, cleaned[field] if field != "vet_name" else cleaned[field][:80])
+        ctx.session.visit_id = visit.id
+        created = False
+    proposal["fields"] = cleaned
+    return {
+        "message": "已新建门诊病历" if created else "病历已更新",
+        "result_id": visit.id, "created_visit": created, "visit_id": visit.id,
+    }
+
+
+def _confirm_prescription(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    cleaned = clean_prescription_items(db, items)
+    mode, visit = _pick_visit(ctx, {**proposal, "create_new": False}, requested_visit)
+    visit_id = visit.id if mode == "use" and visit is not None else None
+    presc = Prescription(
+        visit_id=visit_id, customer_id=ctx.customer.id, pet_id=ctx.pet.id,
+        prescribed_date=beijing_today().isoformat(), vet_name=ctx.actor,
+        status="draft", total_amount=0.0, package_price=0.0,
+        notes=_plain(fields.get("notes"), 2000), created_by=ctx.username, created_at=stored_now(),
+    )
+    db.add(presc)
+    db.flush()
+    for item in cleaned:
+        quantity = _trim_num(item["quantity_num"])
+        if item["quantity_unit"]:
+            quantity = f"{quantity}{item['quantity_unit']}"
+        db.add(PrescriptionItem(
+            prescription_id=presc.id, item_id=None, drug_name=item["drug_name"],
+            drug_type=item["route"], dose_amount=item["dose_amount"], dose_unit=item["dose_unit"],
+            times_per_day=item["times_per_day"], duration_days=item["duration_days"],
+            instructions=item["instructions"], quantity_num=item["quantity_num"],
+            quantity=quantity[:40], item_unit=item["quantity_unit"],
+            dosage=f"{_trim_num(item['dose_amount'])}{item['dose_unit']}"[:80],
+            frequency=_times_label(item["times_per_day"])[:80], unit_price=0.0, subtotal=0.0,
+        ))
+    proposal["items"] = cleaned
+    return {
+        "message": "处方草稿已保存。尚未绑库存、扣库存或生成收费单。",
+        "result_id": presc.id, "prescription_id": presc.id, "status": "draft",
+    }
+
+
+def _confirm_anesthesia_order(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    vet = _plain(fields.get("vet_name"), 80)
+    if vet not in set(ctx.catalog["vets"]):
+        raise AgentDraftError("麻醉医师必须是当前门店在职医生")
+    if not items:
+        raise AgentDraftError("请至少保留一项麻醉药品")
+    cleaned = []
+    for row in items:
+        name = _plain(row.get("drug_name"), 120)
+        if not name:
+            continue
+        matched = _match_named(name, ctx.catalog["anesthesia"])
+        qty = _positive_float(row.get("total_qty") or 1, f"「{name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        cleaned.append({
+            "item_id": matched.id if matched else None,
+            "drug_name": (matched.name if matched else name)[:120],
+            "route": _plain(row.get("route") or "IV", 20) or "IV",
+            "concentration": _plain(row.get("concentration"), 40),
+            "dose_amount": _nonnegative_float(row.get("dose_amount")),
+            "dose_unit": _plain(row.get("dose_unit") or "mg", 20) or "mg",
+            "total_qty": qty,
+            "total_unit": _plain(row.get("total_unit"), 20),
+            "unit_price": price,
+            "subtotal": round(price * qty, 2),
+            "is_service": bool(matched and matched.is_service),
+            "note": _plain(row.get("note"), 200),
+        })
+    if not cleaned:
+        raise AgentDraftError("请至少保留一项麻醉药品")
+    mode, visit = _pick_visit(ctx, {**proposal, "create_new": False}, requested_visit)
+    visit_id = visit.id if mode == "use" and visit is not None else None
+    order = AnesthesiaOrder(
+        visit_id=visit_id, customer_id=ctx.customer.id, pet_id=ctx.pet.id,
+        anesth_date=_date_or_today(str(fields.get("anesth_date") or "")),
+        asa_grade=_plain(fields.get("asa_grade"), 10), vet_name=vet, cosigner="",
+        start_time=_plain(fields.get("start_time"), 10), end_time=_plain(fields.get("end_time"), 10),
+        recovery="", status="issued", inventory_mode="monitor",
+        total_amount=round(sum(row["subtotal"] for row in cleaned), 2),
+        store=(ctx.pet.store or ctx.store or "")[:40],
+        notes=_plain(fields.get("notes"), 4000), created_by=ctx.username, created_at=stored_now(),
+    )
+    db.add(order)
+    db.flush()
+    for row in cleaned:
+        db.add(AnesthesiaOrderItem(order_id=order.id, **row))
+    db.flush()
+    if visit_id:
+        from app.main import _sync_visit_invoice
+        _sync_visit_invoice(db, visit_id, ctx.username)
+    proposal["items"] = cleaned
+    return {
+        "message": "麻醉单已开具。未扣库存，未发药。" + ("已同步该病历的未收款收费单。" if visit_id else "未挂病历，未生成收费单。"),
+        "result_id": order.id, "anesthesia_order_id": order.id, "status": "issued",
+    }
+
+
+def _confirm_monitor(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    mode, visit = _pick_visit(ctx, {**proposal, "create_new": False}, requested_visit)
+    if mode != "use" or visit is None:
+        raise AgentDraftError("麻醉监护必须挂在一份未结束病历上。请先确认新建病历，或点选已有病历。")
+    from app.main import _staff_start_anesthesia_monitor
+    payload = {
+        "procedure": _plain(fields.get("procedure"), 200),
+        "anesthetist": _plain(fields.get("anesthetist"), 80) or ctx.actor,
+        "surgeon": _plain(fields.get("surgeon"), 80),
+        "asa_grade": _plain(fields.get("asa_grade"), 10),
+        "agent": _plain(fields.get("agent"), 80),
+        "weight_kg": _nonnegative_float(fields.get("weight_kg") or 0),
+    }
+    sheet, reused = _staff_start_anesthesia_monitor(db, ctx.user, visit, ctx.pet, payload, commit=False)
+    ctx.session.visit_id = visit.id
+    return {
+        "message": "已沿用进行中的麻醉监护，没有新建第二张。" if reused else "已开启麻醉监护。只写了表头，没有开瓶或给药。",
+        "result_id": sheet.id, "monitor_id": sheet.id, "reused": reused,
+    }
+
+
+def _confirm_grooming(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    from app.main import _staff_save_grooming_order
+    groomer = _plain(fields.get("groomer_name"), 80)
+    if groomer not in set(ctx.catalog["groomers"]):
+        raise AgentDraftError("主操作人必须选择当前门店在职的助理、美容师或合伙人")
+    payload_items = []
+    for row in items:
+        payload_items.append({
+            "item_id": row.get("item_id"),
+            "quantity": row.get("quantity"),
+            "unit_price": row.get("unit_price"),
+            "notes": "",
+        })
+    saved = _staff_save_grooming_order(db, ctx.user, ctx.pet, {
+        "order_date": _date_or_today(str(fields.get("order_date") or "")),
+        "groomer_name": groomer,
+        "assistant_name": _plain(fields.get("assistant_name"), 80),
+        "skin_condition": _plain(fields.get("skin_condition"), 200),
+        "behavior_note": _plain(fields.get("behavior_note"), 200),
+        "notes": _plain(fields.get("notes"), 4000),
+        "items": payload_items,
+    }, commit=False)
+    return {
+        "message": "美容单已开立，未自动收款。",
+        "result_id": saved["grooming_id"], "grooming_id": saved["grooming_id"],
+        "invoice_id": saved.get("invoice_id") or 0,
+    }
+
+
+def _confirm_sales(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    from app.main import (
+        _apply_internal_pricing, _apply_single_use_pack_billing, _deduct_inventory, _sync_sales_order_invoice,
+    )
+    if not items:
+        raise AgentDraftError("请至少保留一项商品")
+    built = []
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None or not item.is_active or item.category not in {"product", "consumable"}:
+            raise AgentDraftError("有商品不存在、已停用或不属于商品单范围")
+        if ctx.store and item.store not in ("", ctx.store):
+            raise AgentDraftError("有商品不属于当前门店")
+        if item.is_controlled or controlled_drug_match(db, item.name):
+            raise AgentDraftError(f"「{item.name}」是管控药，不能从商品单出库")
+        qty = _positive_float(row.get("quantity"), f"「{item.name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        built.append({
+            "item_id": item.id, "item_name": item.name, "item_type": "product",
+            "unit_price": price, "quantity": qty, "subtotal": round(price * qty, 2), "notes": "",
+        })
+    _apply_single_use_pack_billing(db, built)
+    _apply_internal_pricing(db, built, ctx.customer.id)
+    total = round(sum(row["subtotal"] for row in built), 2)
+    order = SalesOrder(
+        customer_id=ctx.customer.id, visit_id=None, pet_id=ctx.pet.id if ctx.pet else None,
+        order_date=_date_or_today(str(fields.get("order_date") or "")),
+        status="pending", total_amount=total, payment_method="",
+        notes=_plain(fields.get("notes"), 4000), created_by=ctx.username, created_at=stored_now(),
+    )
+    db.add(order)
+    db.flush()
+    for row in built:
+        db.add(SalesOrderItem(
+            order_id=order.id, item_id=row["item_id"], item_name=row["item_name"],
+            item_type=row["item_type"], unit_price=row["unit_price"], quantity=row["quantity"],
+            subtotal=row["subtotal"], notes="",
+        ))
+        if row["item_id"] and row["quantity"] > 0:
+            _deduct_inventory(db, row["item_id"], row["quantity"], "sales_order", order.id, ctx.username, f"销售单#{order.id}")
+    db.flush()
+    _sync_sales_order_invoice(db, order.id, ctx.username)
+    return {
+        "message": (
+            "商品单已开立，状态为待处理。出库规则与桌面销售单相同（服务不扣，整瓶计费向上取整，员工内购按进价）。"
+            + ("已生成未关联病历的未收款收费单。" if total > 0 else "金额为 0，未生成收费单。")
+            + "未自动收款。"
+        ),
+        "result_id": order.id, "sales_order_id": order.id, "status": "pending",
+    }
+
+
+def _prevention_payload(fields: dict, mode: str) -> dict:
+    is_free = str(fields.get("is_free") or "") in {"是", "true", "1", "yes"}
+    return {
+        "mode": mode,
+        "item_id": fields.get("item_id"),
+        "quantity": fields.get("quantity") or 1,
+        "unit_price": fields.get("unit_price") or 0,
+        "order_date": _date_or_today(str(fields.get("order_date") or "")),
+        "vet_name": _plain(fields.get("vet_name"), 80),
+        "batch_no": _plain(fields.get("batch_no"), 80),
+        "notes": _plain(fields.get("notes"), 4000),
+        "vaccine_type": _plain(fields.get("vaccine_type"), 40) or "other",
+        "dose_number": fields.get("dose_number") or 1,
+        "next_due_date": _optional_date(str(fields.get("next_due_date") or "")),
+        "is_free": is_free,
+        "request_vaccine_consent": True,
+        "deworm_type": _plain(fields.get("deworm_type"), 40) or "external",
+        "weight_kg": fields.get("weight_kg") or 0,
+        "dose": _plain(fields.get("dose"), 80),
+    }
+
+
+def _confirm_vaccine(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    from app.main import _staff_save_prevention_order
+    saved = _staff_save_prevention_order(db, ctx.user, ctx.pet, _prevention_payload(fields, "vaccine"), commit=False)
+    return {
+        "message": "疫苗已按员工端开单写入，未自动收款。",
+        "result_id": saved["record_id"], "record_id": saved["record_id"],
+        "invoice_id": saved.get("invoice_id") or 0,
+    }
+
+
+def _confirm_deworming(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    from app.main import _staff_save_prevention_order
+    if _nonnegative_float(fields.get("weight_kg") or 0) <= 0:
+        raise AgentDraftError("驱虫需要填写本次体重")
+    saved = _staff_save_prevention_order(db, ctx.user, ctx.pet, _prevention_payload(fields, "deworming"), commit=False)
+    return {
+        "message": "驱虫已按员工端开单写入，未自动收款。",
+        "result_id": saved["record_id"], "record_id": saved["record_id"],
+        "invoice_id": saved.get("invoice_id") or 0,
+    }
+
+
+_CONFIRMERS = {
+    "visit_chart": _confirm_visit,
+    "prescription": _confirm_prescription,
+    "anesthesia_order": _confirm_anesthesia_order,
+    "anesthesia_monitor": _confirm_monitor,
+    "grooming": _confirm_grooming,
+    "sales": _confirm_sales,
+    "vaccine": _confirm_vaccine,
+    "deworming": _confirm_deworming,
+}
+
+
+def dismiss_proposal(db, session, message_id: int) -> None:
+    row = db.get(StaffAgentMessage, message_id)
+    if row is None or row.session_id != session.id or not row.proposal_kind or row.proposal_kind == "lookup":
+        raise AgentDraftError("找不到这份草稿", 404)
+    if row.proposal_status == "confirmed":
+        raise AgentDraftError("这份草稿已经确认，不能放弃", 400)
+    row.proposal_status = "dismissed"
+    _touch(session)
+    db.commit()

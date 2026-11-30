@@ -5,6 +5,7 @@
   <view wx:if="{{loading}}" class="staff-loading">正在载入今日工作…</view>
   <block wx:else>
     <view class="staff-section"><view class="staff-eyebrow">TODAY · {{dateLabel}}</view><view class="staff-title">今日工作</view><view class="staff-desc">{{profile.display_name || '员工'}}，欢迎回来</view></view>
+    <view class="staff-row primary" bindtap="goAgent"><view class="staff-row-index">话</view><view class="staff-row-main"><view class="staff-row-title">对话办理</view><view class="staff-row-sub">说出电话、尾号或宠物名，锁定客户后继续写病历、开处方、麻醉、美容、商品、疫苗和驱虫</view></view></view>
     <view class="staff-kpis today-kpis"><view class="staff-kpi"><view class="staff-kpi-num">{{stats.appointments || 0}}</view><view class="staff-kpi-label">预约</view></view><view class="staff-kpi"><view class="staff-kpi-num">{{stats.visits || 0}}</view><view class="staff-kpi-label">就诊</view></view></view>
     <view class="staff-row primary" bindtap="goTnr"><view class="staff-row-index">TNR</view><view class="staff-row-main"><view class="staff-row-title">今日 TNR</view><view class="staff-row-sub">确认猫只、拍摄术后资料、完成手术登记</view></view><view class="staff-row-count">{{stats.tnr_today || 0}}</view></view>
     <view class="staff-row" bindtap="goMaterials"><view class="staff-row-index">IMG</view><view class="staff-row-main"><view class="staff-row-title">病例素材</view><view class="staff-row-sub">选择病例，现场拍摄照片或视频</view></view><view class="staff-row-count">{{stats.visits || 0}}</view></view>

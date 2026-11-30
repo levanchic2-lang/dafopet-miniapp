@@ -1459,6 +1459,45 @@ class VisitConsultationDraft(Base):
     pet = relationship("Pet", foreign_keys=[pet_id])
 
 
+class StaffAgentSession(Base):
+    """员工小程序的一段对话。先锁定客户，再在该客户下连续办理。锁定前不能写入。"""
+    __tablename__ = "staff_agent_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    visit_id: Mapped[int | None] = mapped_column(ForeignKey("visits.id", ondelete="SET NULL"), nullable=True, index=True)
+    customer_id = mapped_column(ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, default=None)
+    pet_id = mapped_column(ForeignKey("pets.id", ondelete="SET NULL"), nullable=True, default=None)
+    locked_customer_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    locked_pet_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    locked_by: Mapped[str] = mapped_column(String(80), default="")
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    visit = relationship("Visit", foreign_keys=[visit_id])
+
+
+class StaffAgentMessage(Base):
+    """对话消息。处方/病历内容在确认前只放在 proposal_json，不写正式表。"""
+    __tablename__ = "staff_agent_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("staff_agent_sessions.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    role: Mapped[str] = mapped_column(String(20), default="assistant")
+    content: Mapped[str] = mapped_column(Text, default="")
+    proposal_kind: Mapped[str] = mapped_column(String(30), default="")  # 动作注册表里的 kind，或 lookup
+    proposal_status: Mapped[str] = mapped_column(String(20), default="")  # pending / confirmed / dismissed
+    proposal_json: Mapped[str] = mapped_column(Text, default="")
+    result_ref_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    session = relationship("StaffAgentSession", foreign_keys=[session_id])
+
+
 class Wallet(Base):
     """客户钱包：现金预存款。一个客户一个钱包行。"""
     __tablename__ = "wallets"

@@ -98,6 +98,13 @@ def run_apply_units() -> int:
     )
     if geo.returncode != 0:
         return geo.returncode
+    print("[0/4] 员工小程序接诊助手草稿")
+    agent = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_staff_agent.py")],
+        cwd=ROOT,
+    )
+    if agent.returncode != 0:
+        return agent.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")
