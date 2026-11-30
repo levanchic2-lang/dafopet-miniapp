@@ -1,44 +1,59 @@
 const { staffGet, staffPost, staffUpload } = require("../../../utils/api");
 const { runWithPrivacyGuard } = require("../../../utils/privacy");
 
-const VISIT_FIELDS = ["chief_complaint", "physical_exam", "diagnosis", "treatment_plan", "notes"];
-const DRUG_FIELDS = ["drug_name", "route", "dose_amount", "dose_unit", "times_per_day", "duration_days", "instructions", "quantity_num", "quantity_unit"];
-
 function pad2(value) { return String(value).padStart(2, "0"); }
+
+function fieldObject(specs, fields) {
+  const form = {};
+  (specs || []).forEach((spec) => {
+    const value = fields && fields[spec.key];
+    form[spec.key] = value == null ? "" : String(value);
+  });
+  return form;
+}
 
 function decorate(messages) {
   return (messages || []).map((row) => {
     const item = Object.assign({}, row);
     const proposal = item.proposal || null;
-    if (!proposal) return item;
-    if (proposal.kind === "visit_fields") {
-      const form = {};
-      VISIT_FIELDS.forEach((field) => { form[field] = (proposal.fields && proposal.fields[field]) || ""; });
-      item.form = form;
-    } else if (proposal.kind === "prescription") {
-      item.form = {
-        notes: proposal.notes || "",
-        items: (proposal.items || []).map((drug) => {
-          const copy = {};
-          DRUG_FIELDS.forEach((field) => { copy[field] = drug[field] == null ? "" : String(drug[field]); });
-          return copy;
-        })
-      };
-    }
+    if (!proposal || proposal.kind === "lookup") return item;
+    const fields = fieldObject(proposal.field_specs, proposal.fields);
+    const items = (proposal.items || []).map((entry) => {
+      const copy = {};
+      (proposal.item_specs || []).forEach((spec) => {
+        const value = entry[spec.key];
+        copy[spec.key] = value == null ? "" : String(value);
+      });
+      return copy;
+    });
+    item.form = { fields, items, visit_id: proposal.visit_id || 0 };
+    item.fieldRows = (proposal.field_specs || []).map((spec) => ({
+      key: spec.key, label: spec.label, readonly: !!spec.readonly, value: fields[spec.key] || ""
+    }));
+    item.itemRows = items.map((entry) => ({
+      cells: (proposal.item_specs || []).map((spec) => ({
+        key: spec.key, label: spec.label, readonly: !!spec.readonly, value: entry[spec.key] || ""
+      }))
+    }));
     return item;
   });
 }
 
 Page({
   data: {
-    id: 0, loading: true, busy: false, error: "",
-    visits: [], identity: {}, messages: [],
-    locked: false, canWrite: false, llmConfigured: true, speechConfigured: false,
-    draftText: "", recording: false, startingRecording: false, elapsedLabel: "00:00"
+    loading: true, busy: false, error: "",
+    identity: {}, focus: null, notice: "", messages: [],
+    locked: false, canChart: false, llmConfigured: true, speechConfigured: false,
+    draftText: "", recording: false, startingRecording: false, elapsedLabel: "00:00",
+    customerId: 0, petId: 0, visitId: 0
   },
 
   onLoad(options) {
-    this.setData({ id: Number(options.id || 0) });
+    this.setData({
+      customerId: Number(options.customer_id || 0),
+      petId: Number(options.pet_id || 0),
+      visitId: Number(options.visit_id || options.id || 0)
+    });
     this.setupRecorder();
     this.load();
   },
@@ -88,18 +103,18 @@ Page({
 
   async load(silent) {
     if (!silent) this.setData({ loading: true, error: "" });
+    const query = [];
+    if (this.data.visitId) query.push("visit_id=" + this.data.visitId);
+    else if (this.data.customerId) {
+      query.push("customer_id=" + this.data.customerId);
+      if (this.data.petId) query.push("pet_id=" + this.data.petId);
+    }
     try {
-      if (!this.data.id) {
-        const result = await staffGet("/api/staff-miniapp/agent/open-visits");
-        this.setData({ visits: result.items || [] });
-        wx.setNavigationBarTitle({ title: "选择病历" });
-      } else {
-        const result = await staffGet(`/api/staff-miniapp/visits/${this.data.id}/agent`);
-        this.applyState(result);
-      }
+      const result = await staffGet("/api/staff-miniapp/agent" + (query.length ? "?" + query.join("&") : ""));
+      this.applyState(result);
     } catch (err) {
       if (err && err.statusCode === 401) { wx.redirectTo({ url: "/pages/staff/login/login" }); return; }
-      this.setData({ error: (err && (err.detail || err.errMsg)) || "接诊助手加载失败" });
+      this.setData({ error: (err && (err.detail || err.errMsg)) || "对话加载失败" });
     } finally {
       if (!silent) this.setData({ loading: false });
       wx.stopPullDownRefresh();
@@ -109,75 +124,83 @@ Page({
   applyState(result) {
     const identity = result.identity || {};
     this.setData({
-      identity,
+      identity, focus: result.focus || null, notice: result.notice || "",
       messages: decorate(result.messages),
-      locked: !!result.locked,
-      canWrite: !!result.can_write,
+      locked: !!result.locked, canChart: !!result.can_chart,
       llmConfigured: result.llm_configured !== false,
       speechConfigured: !!result.speech_configured
     });
-    wx.setNavigationBarTitle({ title: `${identity.pet_name || "宠物"} · 接诊助手` });
+    const title = identity.pet_name ? `${identity.pet_name} · 对话` : (identity.customer_name ? `${identity.customer_name} · 对话` : "对话办理");
+    wx.setNavigationBarTitle({ title });
   },
 
-  openVisit(e) {
-    const id = Number(e.currentTarget.dataset.id || 0);
-    if (id) wx.navigateTo({ url: "/pages/staff/agent/agent?id=" + id });
-  },
-
-  async lockIdentity() {
-    if (this.data.busy || !this.data.identity.visit_id) return;
-    const name = `${this.data.identity.customer_name} / ${this.data.identity.pet_name} / 病历 #${this.data.identity.visit_id}`;
-    const confirmed = await new Promise((resolve) => wx.showModal({
-      title: "锁定当前病历",
-      content: `请确认接下来的对话只针对：${name}`,
-      confirmText: "锁定",
-      success: (res) => resolve(Boolean(res.confirm))
-    }));
-    if (!confirmed) return;
+  async lockCandidate(e) {
+    if (this.data.busy) return;
+    const customerId = Number(e.currentTarget.dataset.customer || 0);
+    const petId = Number(e.currentTarget.dataset.pet || 0);
+    if (!customerId) return;
     this.setData({ busy: true, error: "" });
     try {
-      const result = await staffPost(`/api/staff-miniapp/visits/${this.data.id}/agent/lock`, {
-        customer_id: this.data.identity.customer_id,
-        pet_id: this.data.identity.pet_id
-      });
+      const result = await staffPost("/api/staff-miniapp/agent/lock", { customer_id: customerId, pet_id: petId });
       this.applyState(result);
     } catch (err) {
       this.setData({ error: (err && err.detail) || "锁定失败" });
     } finally { this.setData({ busy: false }); }
   },
 
+  async changeCustomer() {
+    if (this.data.busy) return;
+    this.setData({ busy: true, error: "" });
+    try {
+      const result = await staffPost("/api/staff-miniapp/agent/unlock", {});
+      this.setData({ customerId: 0, petId: 0, visitId: 0 });
+      this.applyState(result);
+    } catch (err) {
+      this.setData({ error: (err && err.detail) || "没能更换客户" });
+    } finally { this.setData({ busy: false }); }
+  },
+
   onDraft(e) { this.setData({ draftText: e.detail.value || "" }); },
 
-  onVisitField(e) {
+  onField(e) {
     const index = Number(e.currentTarget.dataset.index);
     const field = e.currentTarget.dataset.field;
-    if (!VISIT_FIELDS.includes(field)) return;
-    this.setData({ [`messages[${index}].form.${field}`]: e.detail.value || "" });
+    const rowIndex = Number(e.currentTarget.dataset.rowIndex);
+    const value = e.detail.value || "";
+    this.setData({
+      [`messages[${index}].form.fields.${field}`]: value,
+      [`messages[${index}].fieldRows[${rowIndex}].value`]: value
+    });
   },
 
-  onDrugField(e) {
+  onItemField(e) {
     const index = Number(e.currentTarget.dataset.index);
-    const drugIndex = Number(e.currentTarget.dataset.drugIndex);
+    const itemIndex = Number(e.currentTarget.dataset.itemIndex);
+    const cellIndex = Number(e.currentTarget.dataset.cellIndex);
     const field = e.currentTarget.dataset.field;
-    if (!DRUG_FIELDS.includes(field)) return;
-    this.setData({ [`messages[${index}].form.items[${drugIndex}].${field}`]: e.detail.value || "" });
+    const value = e.detail.value || "";
+    this.setData({
+      [`messages[${index}].form.items[${itemIndex}].${field}`]: value,
+      [`messages[${index}].itemRows[${itemIndex}].cells[${cellIndex}].value`]: value
+    });
   },
 
-  onRxNotes(e) {
+  chooseVisit(e) {
     const index = Number(e.currentTarget.dataset.index);
-    this.setData({ [`messages[${index}].form.notes`]: e.detail.value || "" });
+    const visitId = Number(e.currentTarget.dataset.visit || 0);
+    this.setData({ [`messages[${index}].form.visit_id`]: visitId });
   },
 
   async sendText() {
     const text = (this.data.draftText || "").trim();
-    if (!text || this.data.busy || !this.data.locked) return;
+    if (!text || this.data.busy) return;
     this.setData({ busy: true, error: "" });
     try {
-      const result = await staffPost(`/api/staff-miniapp/visits/${this.data.id}/agent/messages`, { text }, 180000);
+      const result = await staffPost("/api/staff-miniapp/agent/messages", { text }, 180000);
       this.setData({ draftText: "" });
       this.applyState(result);
     } catch (err) {
-      this.setData({ error: (err && err.detail) || "这次没有生成草稿，病历未改动" });
+      this.setData({ error: (err && err.detail) || "这次没有生成草稿，没有写入" });
       this.load(true);
     } finally { this.setData({ busy: false }); }
   },
@@ -195,7 +218,7 @@ Page({
   },
 
   async startRecording() {
-    if (this.data.busy || this.data.recording || this.data.startingRecording || !this.data.locked) return;
+    if (this.data.busy || this.data.recording || this.data.startingRecording) return;
     if (!this.data.speechConfigured) {
       wx.showModal({ title: "语音转写未配置", content: "服务器尚未配置接诊录音转写服务，请改用文字输入。", showCancel: false });
       return;
@@ -223,10 +246,7 @@ Page({
     this.setData({ busy: true, error: "" });
     wx.showLoading({ title: "正在转写", mask: true });
     try {
-      const result = await staffUpload(
-        `/api/staff-miniapp/visits/${this.data.id}/agent/transcribe`,
-        filePath, {}, "file", 180000
-      );
+      const result = await staffUpload("/api/staff-miniapp/agent/transcribe", filePath, {}, "file", 180000);
       const text = (result.text || "").trim();
       if (!text) throw new Error("没有识别出文字");
       const draft = this.data.draftText ? `${this.data.draftText}${this.data.draftText.endsWith("\n") ? "" : "\n"}${text}` : text;
@@ -240,62 +260,36 @@ Page({
     }
   },
 
-  confirmVisit(e) {
+  confirmProposal(e) {
     const index = Number(e.currentTarget.dataset.index);
     const message = this.data.messages[index];
-    if (!message || this.data.busy || !message.form) return;
-    const identity = this.data.identity;
+    if (!message || this.data.busy || !message.form || !message.proposal) return;
+    const identity = this.data.identity || {};
+    const who = [identity.customer_name, identity.pet_name].filter(Boolean).join(" / ");
+    const lines = (message.form.items || []).map((item) => {
+      const name = item.name || item.drug_name || item.item_name || "";
+      const qty = item.quantity || item.quantity_num || item.total_qty || "";
+      const price = item.unit_price == null ? "" : item.unit_price;
+      return [name, qty && ("× " + qty), price !== "" && ("单价 " + price), item.stock_note].filter(Boolean).join(" ");
+    }).filter(Boolean).join("\n");
+    const content = [who, message.proposal.effect || "", lines].filter(Boolean).join("\n");
     wx.showModal({
-      title: "确认写入病历",
-      content: `写入 ${identity.customer_name} 的 ${identity.pet_name}，病历 #${identity.visit_id}。请再看一眼上方草稿。`,
+      title: message.proposal.title || "确认",
+      content: content.slice(0, 900),
       confirmText: "确认写入",
       success: async (res) => {
         if (!res.confirm) return;
         this.setData({ busy: true, error: "" });
         try {
-          const result = await staffPost(
-            `/api/staff-miniapp/visits/${this.data.id}/agent/proposals/${message.id}/confirm-visit`,
-            Object.assign({
-              customer_id: identity.customer_id,
-              pet_id: identity.pet_id
-            }, message.form)
-          );
+          const result = await staffPost(`/api/staff-miniapp/agent/proposals/${message.id}/confirm`, {
+            fields: message.form.fields || {},
+            items: message.form.items || [],
+            visit_id: message.form.visit_id || 0
+          });
           this.applyState(result);
-          wx.showToast({ title: "病历已更新", icon: "success" });
+          wx.showToast({ title: "已写入", icon: "success" });
         } catch (err) {
-          this.setData({ error: (err && err.detail) || "病历没有写入" });
-        } finally { this.setData({ busy: false }); }
-      }
-    });
-  },
-
-  confirmPrescription(e) {
-    const index = Number(e.currentTarget.dataset.index);
-    const message = this.data.messages[index];
-    if (!message || this.data.busy || !message.form) return;
-    const identity = this.data.identity;
-    const names = (message.form.items || []).map((item) => item.drug_name).filter(Boolean).join("、") || "药品";
-    wx.showModal({
-      title: "确认处方草稿",
-      content: `为 ${identity.pet_name} 保存草稿：${names}。不扣库存，不收费。正式开具请走统一开单。`,
-      confirmText: "保存草稿",
-      success: async (res) => {
-        if (!res.confirm) return;
-        this.setData({ busy: true, error: "" });
-        try {
-          const result = await staffPost(
-            `/api/staff-miniapp/visits/${this.data.id}/agent/proposals/${message.id}/confirm-prescription`,
-            {
-              customer_id: identity.customer_id,
-              pet_id: identity.pet_id,
-              notes: message.form.notes || "",
-              items: message.form.items || []
-            }
-          );
-          this.applyState(result);
-          wx.showToast({ title: "草稿已保存", icon: "success" });
-        } catch (err) {
-          this.setData({ error: (err && err.detail) || "处方草稿没有保存" });
+          this.setData({ error: (err && err.detail) || "没有写入" });
         } finally { this.setData({ busy: false }); }
       }
     });
@@ -307,7 +301,7 @@ Page({
     if (!message || this.data.busy) return;
     this.setData({ busy: true, error: "" });
     try {
-      const result = await staffPost(`/api/staff-miniapp/visits/${this.data.id}/agent/proposals/${message.id}/dismiss`, {});
+      const result = await staffPost(`/api/staff-miniapp/agent/proposals/${message.id}/dismiss`, {});
       this.applyState(result);
     } catch (err) {
       this.setData({ error: (err && err.detail) || "没能放弃这份草稿" });

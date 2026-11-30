@@ -9304,7 +9304,7 @@ async def api_staff_miniapp_pet_detail(
         "ok": True, "pet": _staff_pet_payload(pet),
         "permissions": {
             "consultation": can_chart,
-            "agent": can_chart,
+            "agent": True,
         },
         "customer": {"id": customer.id, "name": customer.name or "未命名客户", "phone_masked": _mask_phone(customer.phone or "")} if customer else {},
         "summary": {"visits": len(visits), "reports": len(reports), "vaccinations": len(vaccines), "dewormings": len(dewormings), "groomings": len(groomings)},
@@ -9368,12 +9368,8 @@ async def api_staff_miniapp_grooming_order_context(
     }
 
 
-@app.post("/api/staff-miniapp/pets/{pet_id}/grooming-order")
-async def api_staff_miniapp_grooming_order_create(
-    pet_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
-):
-    user = _staff_miniapp_user(request, db)
-    pet = _staff_pet_record(db, user, pet_id)
+def _staff_save_grooming_order(db: Session, user: AdminUser, pet: Pet, payload: dict, commit: bool = True) -> dict:
+    """与员工端美容开单同一套校验、出库和未收款收费单。commit=False 时由调用方一并提交。"""
     customer = db.get(Customer, pet.customer_id) if pet.customer_id else None
     if not customer:
         raise HTTPException(400, "宠物尚未关联客户档案")
@@ -9454,14 +9450,26 @@ async def api_staff_miniapp_grooming_order_create(
                     subtotal=service["subtotal"],
                 ))
             rec.invoice_id = invoice.id
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except Exception as exc:
         db.rollback()
-        logger.exception("[staff-miniapp] grooming order create failed pet=%s", pet_id)
+        logger.exception("[staff-miniapp] grooming order create failed pet=%s", pet.id)
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
         raise HTTPException(400, detail or "美容开单失败")
     return {"ok": True, "grooming_id": rec.id, "invoice_id": rec.invoice_id or 0,
             "total": total, "message": "美容开单完成"}
+
+
+@app.post("/api/staff-miniapp/pets/{pet_id}/grooming-order")
+async def api_staff_miniapp_grooming_order_create(
+    pet_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    user = _staff_miniapp_user(request, db)
+    pet = _staff_pet_record(db, user, pet_id)
+    return _staff_save_grooming_order(db, user, pet, payload or {})
 
 
 def _staff_prevention_item(
@@ -9524,12 +9532,8 @@ async def api_staff_miniapp_prevention_order_context(
     }
 
 
-@app.post("/api/staff-miniapp/pets/{pet_id}/prevention-order")
-async def api_staff_miniapp_prevention_order_create(
-    pet_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
-):
-    user = _staff_miniapp_user(request, db)
-    pet = _staff_pet_record(db, user, pet_id)
+def _staff_save_prevention_order(db: Session, user: AdminUser, pet: Pet, payload: dict, commit: bool = True) -> dict:
+    """与员工端疫苗/驱虫开单同一套校验、出库和未收款收费单。"""
     customer = db.get(Customer, pet.customer_id) if pet.customer_id else None
     if not customer:
         raise HTTPException(400, "宠物尚未关联客户档案")
@@ -9626,13 +9630,16 @@ async def api_staff_miniapp_prevention_order_create(
                 subtotal=total,
             ))
             rec.invoice_id = invoice.id
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except HTTPException:
         db.rollback()
         raise
     except Exception as exc:
         db.rollback()
-        logger.exception("[staff-miniapp] prevention order create failed pet=%s mode=%s", pet_id, mode)
+        logger.exception("[staff-miniapp] prevention order create failed pet=%s mode=%s", pet.id, mode)
         raise HTTPException(400, str(exc) or "预防开单失败")
     label = "疫苗" if mode == "vaccine" else "驱虫"
     return {
@@ -9640,6 +9647,15 @@ async def api_staff_miniapp_prevention_order_create(
         "consent_task_id": consent_task.id if consent_task else 0,
         "total": total, "message": f"{label}开单完成",
     }
+
+
+@app.post("/api/staff-miniapp/pets/{pet_id}/prevention-order")
+async def api_staff_miniapp_prevention_order_create(
+    pet_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    user = _staff_miniapp_user(request, db)
+    pet = _staff_pet_record(db, user, pet_id)
+    return _staff_save_prevention_order(db, user, pet, payload or {})
 
 
 @app.get("/api/staff-miniapp/reports/{report_id}/file")
@@ -9969,235 +9985,235 @@ async def api_staff_miniapp_visit_consultation_confirm(
     return {"ok": True, "message": "病历已更新", "visit_id": visit.id}
 
 
-def _staff_agent_editor(request: Request, db: Session, visit_id: int):
-    """对话助手与接诊录音同一权限：医生或超级管理员，且只能看本店病历。"""
-    user = _staff_miniapp_user(request, db)
-    _require_staff_visit_editor(user)
-    visit, pet, customer = _staff_visit_record(db, user, visit_id)
-    return user, visit, pet, customer
+def _staff_agent_user(request: Request, db: Session):
+    return _staff_miniapp_user(request, db)
 
 
-def _staff_agent_state(db: Session, visit, pet, customer) -> dict:
+def _staff_agent_bundle(db: Session, user: AdminUser, session):
     from app.services.report_llm import report_llm_configured
-    from app.services.staff_agent import build_state
+    from app.services.staff_agent import TurnContext, build_state, load_catalog, open_visits_for_pet
     from app.services.visit_consultation_ai import speech_transcription_configured
 
-    return build_state(
-        db, visit, pet, customer,
+    customer = db.get(Customer, session.locked_customer_id) if session.locked_customer_id else None
+    pet = db.get(Pet, session.locked_pet_id) if session.locked_pet_id else None
+    store = (user.store or "").strip()
+    opens = open_visits_for_pet(db, pet, store) if pet is not None else []
+    ctx = TurnContext(
+        db, user, session, customer, pet, load_catalog(db, store), "", opens,
+    )
+    state = build_state(
+        db, session, user,
         llm_configured=report_llm_configured(),
         speech_configured=speech_transcription_configured(),
     )
+    return ctx, state
 
 
 def _raise_agent_error(exc) -> None:
+    from fastapi import HTTPException as _HTTPException
     from app.services.staff_agent import AgentDraftError
 
     if isinstance(exc, AgentDraftError):
         raise HTTPException(exc.status_code, exc.message)
+    if isinstance(exc, _HTTPException):
+        raise exc
     raise exc
 
 
-@app.get("/api/staff-miniapp/agent/open-visits")
-async def api_staff_miniapp_agent_open_visits(request: Request, db: Session = Depends(get_db)):
-    """今日未结束、已关联客户和宠物的病历。医生从这里进入对话。"""
-    user = _staff_miniapp_user(request, db)
-    _require_staff_visit_editor(user)
-    today = beijing_today().isoformat()
-    store = (user.store or "").strip()
-    query = db.query(Visit).filter(
-        Visit.visit_date == today,
-        Visit.status != "closed",
-        Visit.pet_id != None,  # noqa: E711
-        Visit.customer_id != None,  # noqa: E711
-    )
-    if store:
-        query = query.filter(or_(Visit.store == store, Visit.store == "", Visit.store == None))  # noqa: E711
-    rows = query.order_by(Visit.id.desc()).limit(40).all()
-    items = []
-    for visit in rows:
-        pet = db.get(Pet, visit.pet_id) if visit.pet_id else None
-        customer = db.get(Customer, visit.customer_id) if visit.customer_id else None
-        if not pet or not customer:
-            continue
-        if store and pet.store not in (None, "", store):
-            continue
-        summary = (visit.diagnosis or visit.chief_complaint or "尚未填写").strip()
-        items.append({
-            "id": visit.id,
-            "date": visit.visit_date or "",
-            "pet_name": pet.name or "未命名",
-            "customer_name": customer.name or "未命名客户",
-            "summary": summary[:80],
-        })
-    return {"ok": True, "date": today, "items": items}
-
-
-@app.get("/api/staff-miniapp/visits/{visit_id}/agent")
-async def api_staff_miniapp_visit_agent(visit_id: int, request: Request, db: Session = Depends(get_db)):
-    _user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
-    return _staff_agent_state(db, visit, pet, customer)
-
-
-@app.post("/api/staff-miniapp/visits/{visit_id}/agent/lock")
-async def api_staff_miniapp_visit_agent_lock(
-    visit_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+@app.get("/api/staff-miniapp/agent")
+async def api_staff_miniapp_agent(
+    request: Request, db: Session = Depends(get_db),
+    customer_id: int = Query(0), pet_id: int = Query(0), visit_id: int = Query(0),
 ):
-    from app.services.staff_agent import AgentDraftError, lock_session
+    """员工端统一对话。不带参数就打开当前会话；带病历号时锁定那份未结束病历。"""
+    from app.services.staff_agent import ensure_session, lock_customer, open_visits_for_pet
 
-    user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
-    actor = (user.display_name or user.username or "")[:80]
+    user = _staff_agent_user(request, db)
+    session = ensure_session(db, user.username or "")
+    notice = ""
+    focus = None
+    if visit_id:
+        visit, pet, customer = _staff_visit_record(db, user, visit_id)
+        if (visit.status or "open") == "closed" or not customer or not pet:
+            notice = "这份病历已结束，或还没有同时关联客户和宠物。对话不会在上面续写。"
+        else:
+            opens = open_visits_for_pet(db, pet, (user.store or "").strip())
+            lock_customer(
+                db, session, customer, pet,
+                (user.display_name or user.username or "")[:80], opens, visit,
+            )
+    elif customer_id:
+        customer, pets = _staff_customer_record(db, user, customer_id)
+        if pet_id and not any(row.id == pet_id for row in pets):
+            raise HTTPException(404, "这只宠物不在该客户的可见档案里")
+        from app.services.staff_agent import _candidate_card
+        focus = _candidate_card(db, customer, pets)
+        if pet_id:
+            focus["suggested_pet_id"] = pet_id
+    _ctx, state = _staff_agent_bundle(db, user, session)
+    state["notice"] = notice
+    state["focus"] = focus
+    state["wrote"] = False
+    return state
+
+
+@app.post("/api/staff-miniapp/agent/lock")
+async def api_staff_miniapp_agent_lock(
+    request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    from app.services.staff_agent import ensure_session, lock_customer, open_visits_for_pet
+
+    user = _staff_agent_user(request, db)
     try:
-        lock_session(
-            db, visit,
-            customer_id=int((payload or {}).get("customer_id") or 0),
-            pet_id=int((payload or {}).get("pet_id") or 0),
-            actor=actor,
-            username=(user.username or "")[:80],
-        )
-    except (AgentDraftError, TypeError, ValueError) as exc:
-        _raise_agent_error(exc if isinstance(exc, AgentDraftError) else AgentDraftError("锁定信息不完整"))
-    return _staff_agent_state(db, visit, pet, customer)
+        customer_id = int((payload or {}).get("customer_id") or 0)
+        pet_id = int((payload or {}).get("pet_id") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "请点选要锁定的客户")
+    customer, pets = _staff_customer_record(db, user, customer_id)
+    pet = None
+    if pet_id:
+        pet = next((row for row in pets if row.id == pet_id), None)
+        if pet is None:
+            raise HTTPException(404, "这只宠物不在该客户的可见档案里")
+    session = ensure_session(db, user.username or "")
+    opens = open_visits_for_pet(db, pet, (user.store or "").strip()) if pet else []
+    lock_customer(
+        db, session, customer, pet,
+        (user.display_name or user.username or "")[:80], opens, None,
+    )
+    _ctx, state = _staff_agent_bundle(db, user, session)
+    state["wrote"] = False
+    return state
 
 
-@app.post("/api/staff-miniapp/visits/{visit_id}/agent/messages")
-async def api_staff_miniapp_visit_agent_message(
-    visit_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+@app.post("/api/staff-miniapp/agent/unlock")
+async def api_staff_miniapp_agent_unlock(request: Request, db: Session = Depends(get_db)):
+    from app.services.staff_agent import ensure_session, unlock_customer
+
+    user = _staff_agent_user(request, db)
+    session = ensure_session(db, user.username or "")
+    unlock_customer(db, session)
+    _ctx, state = _staff_agent_bundle(db, user, session)
+    state["wrote"] = False
+    return state
+
+
+@app.post("/api/staff-miniapp/agent/messages")
+async def api_staff_miniapp_agent_message(
+    request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
 ):
     from app.services.staff_agent import (
-        AgentDraftError,
-        draft_turn,
-        is_confirmation_only,
-        open_session,
-        recent_messages,
-        record_confirmation_refusal,
-        record_model_failure,
-        record_turn,
-        require_locked,
+        AgentDraftError, TurnContext, draft_turn, ensure_session, is_confirmation_only,
+        load_catalog, open_visits_for_pet, recent_messages, record_confirmation_refusal,
+        record_lookup, record_model_failure, record_turn, require_locked, search_customers,
     )
 
-    user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
+    user = _staff_agent_user(request, db)
     text = str((payload or {}).get("text") or "").strip()
     if not text:
         raise HTTPException(400, "请输入要发给助手的内容")
     if len(text) > 4000:
         raise HTTPException(400, "单条内容过长，请分段发送")
-    try:
-        session = require_locked(open_session(db, visit), visit)
-    except AgentDraftError as exc:
-        _raise_agent_error(exc)
+    session = ensure_session(db, user.username or "")
     if is_confirmation_only(text):
         record_confirmation_refusal(db, session, text)
-        state = _staff_agent_state(db, visit, pet, customer)
-        state["reply"] = "对话里回复确认不会写入。请点页面上的核对按钮。"
-        state["wrote_visit"] = False
-        state["created_prescription"] = False
+        _ctx, state = _staff_agent_bundle(db, user, session)
+        state["reply"] = "对话里回复确认不会锁定客户，也不会写入单据。请点页面上的核对按钮。"
+        state["wrote"] = False
+        return state
+    if session.locked_at is None or not session.locked_customer_id:
+        candidates = search_customers(db, (user.store or "").strip(), text)
+        if candidates:
+            reply = "找到以下客户。请在页面上点选锁定，系统不会自动猜中。"
+        else:
+            reply = "没有找到匹配的客户。这次不会新建客户，请换电话尾号、宠物名或品种再试。"
+        record_lookup(db, session, text, reply, candidates)
+        _ctx, state = _staff_agent_bundle(db, user, session)
+        state["reply"] = reply
+        state["candidates"] = candidates
+        state["wrote"] = False
         return state
     try:
-        drafted = await draft_turn(
-            db, visit=visit, pet=pet,
-            customer_name=(customer.name if customer else "") or "",
-            history=recent_messages(db, session),
-            doctor_text=text,
-        )
+        require_locked(session)
+    except AgentDraftError as exc:
+        _raise_agent_error(exc)
+    customer = db.get(Customer, session.locked_customer_id)
+    pet = db.get(Pet, session.locked_pet_id) if session.locked_pet_id else None
+    store = (user.store or "").strip()
+    opens = open_visits_for_pet(db, pet, store) if pet is not None else []
+    ctx = TurnContext(db, user, session, customer, pet, load_catalog(db, store), text, opens)
+    try:
+        drafted = await draft_turn(db, ctx, recent_messages(db, session))
     except AgentDraftError as exc:
         if exc.status_code != 503:
             record_model_failure(db, session, text, exc.message)
-        logger.warning("[staff_agent] draft failed visit=%s status=%s", visit.id, exc.status_code)
+        logger.warning("[staff_agent] draft failed session=%s status=%s", session.id, exc.status_code)
         _raise_agent_error(exc)
-    record_turn(
-        db, session, doctor_text=text, reply=drafted["reply"],
-        visit_fields=drafted["visit_fields"], prescription=drafted["prescription"],
-    )
-    logger.info("[staff_agent] turn visit=%s session=%s", visit.id, session.id)
-    state = _staff_agent_state(db, visit, pet, customer)
+    record_turn(db, session, text, drafted["reply"], drafted["proposals"])
+    logger.info("[staff_agent] turn session=%s proposals=%s", session.id, len(drafted["proposals"]))
+    _ctx, state = _staff_agent_bundle(db, user, session)
     state["reply"] = drafted["reply"]
-    state["wrote_visit"] = False
-    state["created_prescription"] = False
+    state["wrote"] = False
     return state
 
 
-@app.post("/api/staff-miniapp/visits/{visit_id}/agent/proposals/{message_id}/confirm-visit")
-async def api_staff_miniapp_visit_agent_confirm_visit(
-    visit_id: int, message_id: int, request: Request, payload: dict = Body(...),
-    db: Session = Depends(get_db),
+@app.post("/api/staff-miniapp/agent/proposals/{message_id}/confirm")
+async def api_staff_miniapp_agent_confirm(
+    message_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
 ):
-    from app.services.staff_agent import AgentDraftError, confirm_visit_fields, open_session, require_locked
+    from fastapi import HTTPException as _HTTPException
+    from app.services.staff_agent import (
+        AgentDraftError, TurnContext, confirm_proposal, ensure_session, load_catalog, open_visits_for_pet,
+    )
 
-    user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
+    user = _staff_agent_user(request, db)
+    session = ensure_session(db, user.username or "")
+    customer = db.get(Customer, session.locked_customer_id) if session.locked_customer_id else None
+    pet = db.get(Pet, session.locked_pet_id) if session.locked_pet_id else None
+    store = (user.store or "").strip()
+    opens = open_visits_for_pet(db, pet, store) if pet is not None else []
+    ctx = TurnContext(db, user, session, customer, pet, load_catalog(db, store), "", opens)
     try:
-        session = require_locked(open_session(db, visit), visit)
-        result = confirm_visit_fields(
-            db, session, visit, message_id,
-            customer_id=int((payload or {}).get("customer_id") or 0),
-            pet_id=int((payload or {}).get("pet_id") or 0),
-            fields=payload or {},
-            actor=(user.display_name or user.username or "")[:80],
-            username=(user.username or "")[:80],
-        )
-    except (AgentDraftError, TypeError, ValueError) as exc:
-        _raise_agent_error(exc if isinstance(exc, AgentDraftError) else AgentDraftError("确认信息不完整"))
-    state = _staff_agent_state(db, visit, pet, customer)
-    state.update(result)
-    return state
-
-
-@app.post("/api/staff-miniapp/visits/{visit_id}/agent/proposals/{message_id}/confirm-prescription")
-async def api_staff_miniapp_visit_agent_confirm_prescription(
-    visit_id: int, message_id: int, request: Request, payload: dict = Body(...),
-    db: Session = Depends(get_db),
-):
-    from app.services.staff_agent import AgentDraftError, confirm_prescription, open_session, require_locked
-
-    user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
-    body = payload or {}
-    try:
-        session = require_locked(open_session(db, visit), visit)
-        result = confirm_prescription(
-            db, session, visit, message_id,
-            customer_id=int(body.get("customer_id") or 0),
-            pet_id=int(body.get("pet_id") or 0),
-            notes=str(body.get("notes") or ""),
-            items=body.get("items"),
-            actor=(user.display_name or user.username or "")[:80],
-            username=(user.username or "")[:80],
-        )
-    except (AgentDraftError, TypeError, ValueError) as exc:
-        _raise_agent_error(exc if isinstance(exc, AgentDraftError) else AgentDraftError("确认信息不完整"))
-    state = _staff_agent_state(db, visit, pet, customer)
-    state.update(result)
-    return state
-
-
-@app.post("/api/staff-miniapp/visits/{visit_id}/agent/proposals/{message_id}/dismiss")
-async def api_staff_miniapp_visit_agent_dismiss(
-    visit_id: int, message_id: int, request: Request, db: Session = Depends(get_db),
-):
-    from app.services.staff_agent import AgentDraftError, dismiss_proposal, open_session, require_locked
-
-    _user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
-    try:
-        session = require_locked(open_session(db, visit), visit)
-        dismiss_proposal(db, session, visit, message_id)
+        result = confirm_proposal(db, ctx, message_id, payload or {})
     except AgentDraftError as exc:
         _raise_agent_error(exc)
-    return _staff_agent_state(db, visit, pet, customer)
+    except _HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else "确认没有写入"
+        _raise_agent_error(AgentDraftError(detail, exc.status_code))
+    _ctx, state = _staff_agent_bundle(db, user, session)
+    state.update(result)
+    return state
 
 
-@app.post("/api/staff-miniapp/visits/{visit_id}/agent/transcribe")
-async def api_staff_miniapp_visit_agent_transcribe(
-    visit_id: int, request: Request, file: UploadFile = File(...), db: Session = Depends(get_db),
+@app.post("/api/staff-miniapp/agent/proposals/{message_id}/dismiss")
+async def api_staff_miniapp_agent_dismiss(
+    message_id: int, request: Request, db: Session = Depends(get_db),
 ):
-    """把一段语音转成文字，放回输入框。不写病历，也不把文字直接送进对话。"""
+    from app.services.staff_agent import AgentDraftError, dismiss_proposal, ensure_session
+
+    user = _staff_agent_user(request, db)
+    session = ensure_session(db, user.username or "")
+    try:
+        dismiss_proposal(db, session, message_id)
+    except AgentDraftError as exc:
+        _raise_agent_error(exc)
+    _ctx, state = _staff_agent_bundle(db, user, session)
+    state["wrote"] = False
+    return state
+
+
+@app.post("/api/staff-miniapp/agent/transcribe")
+async def api_staff_miniapp_agent_transcribe(
+    request: Request, file: UploadFile = File(...), db: Session = Depends(get_db),
+):
+    """把语音转成文字放回输入框。不发送，也不写入单据。"""
     import tempfile
 
-    from app.services.staff_agent import AgentDraftError, open_session, require_locked
+    from app.services.staff_agent import ensure_session
     from app.services.visit_consultation_ai import speech_transcription_configured, transcribe_visit_audio
 
-    _user, visit, pet, customer = _staff_agent_editor(request, db, visit_id)
-    try:
-        require_locked(open_session(db, visit), visit)
-    except AgentDraftError as exc:
-        _raise_agent_error(exc)
+    user = _staff_agent_user(request, db)
+    session = ensure_session(db, user.username or "")
     if not speech_transcription_configured():
         raise HTTPException(400, "服务器尚未配置接诊录音转写服务，请改用文字输入")
     allowed = {".mp3", ".m4a", ".aac", ".wav", ".mp4"}
@@ -10227,10 +10243,11 @@ async def api_staff_miniapp_visit_agent_transcribe(
     text = str(transcribed.get("text") or "").strip()
     if not text:
         raise HTTPException(400, "录音未识别出有效文字")
-    state = _staff_agent_state(db, visit, pet, customer)
+    _ctx, state = _staff_agent_bundle(db, user, session)
     state["text"] = text[:4000]
-    state["wrote_visit"] = False
+    state["wrote"] = False
     return state
+
 
 
 @app.get("/api/staff-miniapp/visit-materials")
@@ -10551,32 +10568,49 @@ async def api_staff_miniapp_anesthesia_monitors(
     }
 
 
-@app.post("/api/staff-miniapp/visits/{visit_id}/anesthesia-monitor")
-async def api_staff_miniapp_anesthesia_start(
-    visit_id: int, request: Request, payload: dict | None = Body(default=None), db: Session = Depends(get_db),
-):
-    user = _staff_miniapp_user(request, db)
+def _staff_start_anesthesia_monitor(db: Session, user: AdminUser, visit: Visit, pet: Pet, payload: dict | None = None, commit: bool = True):
+    """与员工端「开启麻醉监护」相同：只建表头。已有进行中的单则沿用，不开瓶、不给药。"""
     payload = payload or {}
-    visit, pet, _customer = _staff_visit_record(db, user, visit_id)
     existing = db.query(AnesthesiaMonitorSheet).filter(
         AnesthesiaMonitorSheet.visit_id == visit.id, AnesthesiaMonitorSheet.status == "open",
     ).order_by(AnesthesiaMonitorSheet.id.desc()).first()
     if existing:
-        return {"ok": True, "id": existing.id, "reused": True}
+        return existing, True
     latest_weight = db.query(WeightRecord).filter(WeightRecord.pet_id == pet.id).order_by(WeightRecord.record_date.desc(), WeightRecord.id.desc()).first()
     now = _anmon_now()
     operator = user.display_name or user.username or ""
+    try:
+        weight = float(payload.get("weight_kg") or 0)
+    except (TypeError, ValueError):
+        weight = 0.0
+    if weight <= 0 and latest_weight:
+        weight = float(latest_weight.weight_kg or 0)
     sheet = AnesthesiaMonitorSheet(
         visit_id=visit.id, customer_id=visit.customer_id, pet_id=pet.id,
         monitor_date=now.strftime("%Y-%m-%d"), start_time=now.strftime("%H:%M"),
         procedure=str(payload.get("procedure") or visit.diagnosis or "")[:200],
         anesthetist=str(payload.get("anesthetist") or operator)[:80], surgeon=str(payload.get("surgeon") or visit.vet_name or "")[:80],
         asa_grade=str(payload.get("asa_grade") or "")[:10], agent=str(payload.get("agent") or "")[:80],
-        weight_kg=float(payload.get("weight_kg") or (latest_weight.weight_kg if latest_weight else 0) or 0),
+        weight_kg=max(0.0, weight),
         store=(pet.store or visit.store or user.store or ""), created_by=operator,
     )
-    db.add(sheet); db.commit(); db.refresh(sheet)
-    return {"ok": True, "id": sheet.id, "reused": False}
+    db.add(sheet)
+    if commit:
+        db.commit()
+        db.refresh(sheet)
+    else:
+        db.flush()
+    return sheet, False
+
+
+@app.post("/api/staff-miniapp/visits/{visit_id}/anesthesia-monitor")
+async def api_staff_miniapp_anesthesia_start(
+    visit_id: int, request: Request, payload: dict | None = Body(default=None), db: Session = Depends(get_db),
+):
+    user = _staff_miniapp_user(request, db)
+    visit, pet, _customer = _staff_visit_record(db, user, visit_id)
+    sheet, reused = _staff_start_anesthesia_monitor(db, user, visit, pet, payload or {})
+    return {"ok": True, "id": sheet.id, "reused": reused}
 
 
 @app.get("/api/staff-miniapp/anesthesia-monitors/{sheet_id}")

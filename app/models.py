@@ -1460,11 +1460,11 @@ class VisitConsultationDraft(Base):
 
 
 class StaffAgentSession(Base):
-    """员工小程序对话助手的一次会话。锁定前不能写病历或处方。"""
+    """员工小程序的一段对话。先锁定客户，再在该客户下连续办理。锁定前不能写入。"""
     __tablename__ = "staff_agent_sessions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    visit_id: Mapped[int] = mapped_column(ForeignKey("visits.id", ondelete="CASCADE"), nullable=False, index=True)
+    visit_id: Mapped[int | None] = mapped_column(ForeignKey("visits.id", ondelete="SET NULL"), nullable=True, index=True)
     customer_id = mapped_column(ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, default=None)
     pet_id = mapped_column(ForeignKey("pets.id", ondelete="SET NULL"), nullable=True, default=None)
     locked_customer_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
@@ -1489,7 +1489,7 @@ class StaffAgentMessage(Base):
     )
     role: Mapped[str] = mapped_column(String(20), default="assistant")
     content: Mapped[str] = mapped_column(Text, default="")
-    proposal_kind: Mapped[str] = mapped_column(String(30), default="")  # visit_fields / prescription
+    proposal_kind: Mapped[str] = mapped_column(String(30), default="")  # 动作注册表里的 kind，或 lookup
     proposal_status: Mapped[str] = mapped_column(String(20), default="")  # pending / confirmed / dismissed
     proposal_json: Mapped[str] = mapped_column(Text, default="")
     result_ref_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)

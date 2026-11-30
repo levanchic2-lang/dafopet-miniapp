@@ -25,6 +25,7 @@ Page({
   },
   setTab(e) { this.setData({ activeTab: e.currentTarget.dataset.tab }); },
   openPet(e) { const id = Number(e.currentTarget.dataset.id || 0); if (id) wx.navigateTo({ url: "/pages/staff/pet/pet?id=" + id }); },
+  openAgent() { if (this.data.id) wx.navigateTo({ url: "/pages/staff/agent/agent?customer_id=" + this.data.id }); },
   callCustomer() { if (this.data.customer.phone) wx.makePhoneCall({ phoneNumber: this.data.customer.phone }); },
   unbindWechat() {
     wx.showModal({

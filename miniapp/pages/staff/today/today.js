@@ -1,7 +1,7 @@
 const { staffGet } = require("../../../utils/api");
 
 Page({
-  data: { loading: true, refreshing: false, error: "", profile: {}, dateLabel: "", stats: {}, next: null, canAgent: false },
+  data: { loading: true, refreshing: false, error: "", profile: {}, dateLabel: "", stats: {}, next: null },
   onShow() { this.loadData(); },
   async loadData() {
     let token = "";
@@ -15,7 +15,6 @@ Page({
       this.setData({
         profile, stats: result.stats || {},
         next: result.next_appointment || null,
-        canAgent: profile.role === "superadmin" || profile.mobile_role === "doctor",
         dateLabel: parts.length === 3 ? parts[1] + " / " + parts[2] : result.date || ""
       });
       wx.setStorageSync("STAFF_PROFILE", result.profile || {});

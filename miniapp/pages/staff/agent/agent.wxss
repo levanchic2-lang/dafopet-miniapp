@@ -38,5 +38,15 @@
 .recording-panel{padding:24rpx;background:#fff;border:1rpx solid #7c302c;text-align:center}
 .recording-label{color:#7c302c;font-size:23rpx;font-weight:700}
 .recording-time{margin:10rpx 0 16rpx;font-size:56rpx;font-variant-numeric:tabular-nums}
+.effect,.readonly{padding:16rpx 20rpx;color:#355849;font-size:21rpx;line-height:1.6;white-space:pre-wrap}
+.candidate{padding:8rpx 0 16rpx;border-top:1rpx solid #dedbd4}
+.candidate-name{padding:16rpx 20rpx 0;font-size:28rpx;font-weight:700}
+.candidate-phone,.candidate-pets{padding:6rpx 20rpx 0;color:#66625d;font-size:21rpx}
+.choices{padding:12rpx 20rpx 0}
+.choice{margin:10rpx 0;height:auto;padding:16rpx;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:21rpx;line-height:1.45;text-align:left}
+.choice.on{background:#171717;color:#fff}
+.choice::after,.pet-chip::after{border:0}
+.pet-switch{display:flex;flex-wrap:wrap;gap:8rpx;padding:12rpx 16rpx 0}
+.pet-chip{margin:0;height:64rpx;padding:0 16rpx;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:20rpx;line-height:64rpx}
 .stop-button{height:80rpx;border:0;border-radius:0;background:#7c302c;color:#fff;font-size:24rpx;line-height:80rpx}
 .stop-button::after{border:0}

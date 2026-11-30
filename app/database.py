@@ -2961,11 +2961,11 @@ def _try_sqlite_migrations() -> None:
                 "ON application_revisions(application_id)"
             ))
 
-            # 员工小程序对话助手：只建新表。草稿确认前不写 visits / prescriptions。
+            # 员工小程序对话：只建新表。会话可以先于病历存在，visit_id 可空。
             conn.execute(text(
                 "CREATE TABLE IF NOT EXISTS staff_agent_sessions ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "visit_id INTEGER NOT NULL REFERENCES visits(id) ON DELETE CASCADE, "
+                "visit_id INTEGER REFERENCES visits(id) ON DELETE SET NULL, "
                 "customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL, "
                 "pet_id INTEGER REFERENCES pets(id) ON DELETE SET NULL, "
                 "locked_customer_id INTEGER, "
@@ -2981,6 +2981,10 @@ def _try_sqlite_migrations() -> None:
             conn.execute(text(
                 "CREATE INDEX IF NOT EXISTS idx_staff_agent_sessions_visit "
                 "ON staff_agent_sessions(visit_id)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS idx_staff_agent_sessions_owner "
+                "ON staff_agent_sessions(created_by, status)"
             ))
             conn.execute(text(
                 "CREATE TABLE IF NOT EXISTS staff_agent_messages ("
