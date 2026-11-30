@@ -1,4 +1,4 @@
-<view class="staff-page agent-page has-composer">
+<view class="staff-page agent-page has-composer" style="{{composerPad ? 'padding-bottom:' + composerPad + 'px;' : ''}}">
   <view wx:if="{{loading}}" class="staff-loading">正在读取…</view>
   <view wx:if="{{error}}" class="staff-error">{{error}}</view>
 
@@ -78,18 +78,19 @@
         </view>
       </block>
       <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要写的病历、处方、麻醉、美容、商品、疫苗、驱虫。认成哪一种，就给出草稿。</view>
+      <view class="thread-end"></view>
     </view>
   </block>
 </view>
 
-<view wx:if="{{!loading}}" class="composer">
+<view wx:if="{{!loading}}" class="composer {{keyboardHeight ? 'keyboard-open' : ''}}" style="bottom: {{keyboardHeight}}px;">
   <view wx:if="{{recording}}" class="recording-panel">
     <view class="recording-label">正在听写，结束后会填进输入框，不会直接发送</view>
     <view class="recording-time">{{elapsedLabel}}</view>
     <button class="stop-button" bindtap="stopRecording">结束听写</button>
   </view>
   <block wx:else>
-    <textarea value="{{draftText}}" bindinput="onDraft" maxlength="4000" placeholder="说出电话、宠物，或要办理的内容。回复确认不会保存。" auto-height disabled="{{busy}}"/>
+    <textarea value="{{draftText}}" bindinput="onDraft" bindlinechange="onComposerLine" bindkeyboardheightchange="onKeyboardHeight" bindfocus="onComposerFocus" bindblur="onComposerBlur" adjust-position="{{false}}" show-confirm-bar="{{false}}" maxlength="4000" placeholder="说出电话、宠物，或要办理的内容。回复确认不会保存。" auto-height disabled="{{busy}}"/>
     <view class="composer-actions">
       <button class="voice-button" bindtap="startRecording" loading="{{startingRecording}}" disabled="{{busy || startingRecording || !speechConfigured}}">语音</button>
       <button class="send-button" bindtap="sendText" loading="{{busy}}" disabled="{{busy || !draftText}}">发送</button>
