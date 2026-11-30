@@ -412,7 +412,7 @@ class StaffAgentDraftTests(unittest.TestCase):
             db.close()
         missing_choice = self._confirm(card["id"], {"fields": card["proposal"]["fields"], "visit_id": 0})
         self.assertEqual(missing_choice.status_code, 400, missing_choice.text)
-        self.assertIn("点选", missing_choice.json()["detail"])
+        self.assertIn("回复病历号", missing_choice.json()["detail"])
         fields = dict(card["proposal"]["fields"])
         fields["chief_complaint"] = "咳嗽两天，夜间加重"
         fields["diagnosis"] = "疑似上呼吸道感染"
@@ -618,7 +618,7 @@ class StaffAgentDraftTests(unittest.TestCase):
             "fields": card["proposal"]["fields"], "items": card["proposal"]["items"], "visit_id": 0,
         })
         self.assertEqual(missing.status_code, 400, missing.text)
-        self.assertIn("点选", missing.json()["detail"])
+        self.assertIn("回复病历号", missing.json()["detail"])
         saved = self._confirm(card["id"], {
             "fields": card["proposal"]["fields"], "items": card["proposal"]["items"],
             "visit_id": self.edge_visit_id,
@@ -1251,7 +1251,7 @@ class StaffAgentDraftTests(unittest.TestCase):
         })
         self.assertEqual(drafted.status_code, 200, drafted.text)
         reply = drafted.json()["reply"]
-        self.assertIn("草稿在下方", reply)
+        self.assertIn("点确认才会写入", reply)
         self.assertIn("对话里回复确认不会保存", reply)
         cards = self._pending(drafted.json(), "grooming")
         self.assertEqual(len(cards), 1)
@@ -1271,7 +1271,7 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertNotIn("不能在对话里", mixed_reply)
         self.assertNotIn("没有预约草稿", mixed_reply)
         self.assertIn("没有生成预约卡片", mixed_reply)
-        self.assertIn("草稿在下方", mixed_reply)
+        self.assertIn("点确认才会写入", mixed_reply)
         self.assertNotIn("都准备好了", mixed_reply)
         self.assertEqual(len(self._pending(mixed.json(), "grooming")), 1)
         self.assertEqual(self._pending(mixed.json(), "appointment"), [])
@@ -1318,7 +1318,7 @@ class StaffAgentDraftTests(unittest.TestCase):
         reply = drafted.json()["reply"]
         self.assertNotIn("不能在对话里", reply)
         self.assertNotIn("没有预约草稿", reply)
-        self.assertIn("草稿在下方", reply)
+        self.assertIn("点确认才会写入", reply)
         self.assertIn("对话里回复确认不会保存", reply)
         cards = self._pending(drafted.json(), "appointment")
         self.assertEqual(len(cards), 1)
@@ -1607,8 +1607,13 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertEqual(self._lookup_cards(switched_body), [])
         self.assertNotIn("另一客户", switched_blob)
         self.assertNotIn("请点选客户", switched_blob)
-        kept_card = next(row for row in switched_body["messages"] if row["id"] == card["id"])
-        self.assertEqual(kept_card["proposal"]["status"], "dismissed")
+        self.assertNotIn(card["id"], [row["id"] for row in switched_body["messages"]])
+        db = SessionLocal()
+        try:
+            hidden = db.get(StaffAgentMessage, card["id"])
+            self.assertEqual(hidden.proposal_status, "dismissed")
+        finally:
+            db.close()
         sibling = {row["name"]: row for row in switched_body["identity"]["pets"]}
         self.assertTrue(sibling["小黑"]["selected"])
         self.assertFalse(sibling["豆豆"]["selected"])
@@ -1876,7 +1881,15 @@ class StaffAgentDraftTests(unittest.TestCase):
         })
         self.assertEqual(named_only.status_code, 200, named_only.text)
         named_cards = self._pending(named_only.json(), "exam")
-        self.assertGreaterEqual(len(named_cards), 2)
+        self.assertEqual(len(named_cards), 1)
+        self.assertNotIn(card["id"], [row["id"] for row in named_only.json()["messages"]])
+        self.assertIn(text, self._message_text(named_only.json()))
+        db = SessionLocal()
+        try:
+            hidden = db.get(StaffAgentMessage, card["id"])
+            self.assertEqual(hidden.proposal_status, "dismissed")
+        finally:
+            db.close()
         self.assertEqual([item["name"] for item in named_cards[-1]["proposal"]["items"]], ["血常规"])
         self.assertEqual(self._pending(named_only.json(), "vaccine"), [])
         self.assertIn("疫苗", named_only.json()["reply"])
@@ -2076,7 +2089,7 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertIsNone(card["proposal"]["visit_id"])
         missing = self._confirm(card["id"], self._form_payload(card, visit_id=0))
         self.assertEqual(missing.status_code, 400, missing.text)
-        self.assertIn("点选", missing.json()["detail"])
+        self.assertIn("回复病历号", missing.json()["detail"])
         db = SessionLocal()
         try:
             before = db.query(ExamOrder).count()
@@ -2331,6 +2344,288 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertIn("全面检查", drafted.json()["reply"])
         self.assertIn("不在当前门店检查目录", drafted.json()["reply"])
         self.assertFalse(drafted.json()["wrote"])
+
+    def test_chat_replies_replace_draft_cards(self):
+        """待确认内容是对话里的短句，不是表单卡。说错了再开口，旧句离开可见线程。"""
+        self._lock(self.customer_id, self.single_id)
+        db = SessionLocal()
+        try:
+            before = self._exam_snapshot(db)
+        finally:
+            db.close()
+        solo = self._draft("开血常规", {"reply": "已为你拟好血常规。", "drafts": []})
+        self.assertEqual(solo.status_code, 200, solo.text)
+        first = self._pending(solo.json(), "exam")[0]
+        self.assertEqual(first["proposal"]["display"], "chat")
+        self.assertIn("血常规", first["content"])
+        self.assertIn("数量", first["content"])
+        self.assertIn("单价", first["content"])
+        self.assertIn("80", first["content"])
+        self.assertIn("点确认才会写入", solo.json()["reply"])
+        redo = self._draft("开生化", {"reply": "改成生化。", "drafts": []})
+        self.assertEqual(redo.status_code, 200, redo.text)
+        current = self._pending(redo.json(), "exam")
+        self.assertEqual(len(current), 1)
+        self.assertEqual(current[0]["proposal"]["items"][0]["name"], "生化")
+        self.assertNotIn(first["id"], [row["id"] for row in redo.json()["messages"]])
+        visible = self._message_text(redo.json())
+        self.assertIn("开血常规", visible)
+        self.assertNotIn("已为你拟好血常规", visible)
+        db = SessionLocal()
+        try:
+            hidden = db.get(StaffAgentMessage, first["id"])
+            self.assertEqual(hidden.proposal_status, "dismissed")
+            intro = db.query(StaffAgentMessage).filter(
+                StaffAgentMessage.content.like("%已为你拟好血常规%"),
+            ).one()
+            self.assertEqual(intro.proposal_kind, "thread_note")
+            self.assertEqual(intro.proposal_status, "retired")
+        finally:
+            db.close()
+
+        asked = self._draft("开血常规，还要打一个疫苗", {"reply": "血常规先记下。", "drafts": []})
+        self.assertEqual(asked.status_code, 200, asked.text)
+        exam = self._pending(asked.json(), "exam")[0]
+        self.assertEqual(exam["proposal"]["items"][0]["name"], "血常规")
+        self.assertEqual(self._pending(asked.json(), "vaccine"), [])
+        self.assertIn("目录", asked.json()["reply"])
+        clarified = self._draft("猫三联", {
+            "reply": "疫苗用猫三联。",
+            "drafts": [
+                {"kind": "exam", "items": [{"name": "血常规", "quantity": 1}]},
+                {"kind": "vaccine", "name": "猫三联"},
+            ],
+        })
+        self.assertEqual(clarified.status_code, 200, clarified.text)
+        exams = self._pending(clarified.json(), "exam")
+        vaccines = self._pending(clarified.json(), "vaccine")
+        self.assertEqual([row["id"] for row in exams], [exam["id"]])
+        self.assertEqual(len(vaccines), 1)
+        self.assertEqual(vaccines[0]["proposal"]["fields"]["item_name"], "猫三联")
+        self.assertIn("猫三联", vaccines[0]["content"])
+        self.assertIn("单价", vaccines[0]["content"])
+
+        word = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "确认"}, headers=self.doctor,
+        )
+        self.assertEqual(word.status_code, 200, word.text)
+        self.assertFalse(word.json()["wrote"])
+        self.assertIn("不会写入", word.json()["reply"])
+        self.assertEqual(self._pending(word.json(), "exam")[0]["id"], exam["id"])
+        self.assertEqual(self._pending(word.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+        shrug = self._draft("嗯", {
+            "reply": "请再说一遍要办理的内容。",
+            "drafts": [{"kind": "exam", "items": [{"name": "粪检", "quantity": 1}]}],
+        })
+        self.assertEqual(shrug.json()["reply"], "请再说一遍要办理的内容。")
+        self.assertEqual(self._pending(shrug.json(), "exam")[0]["id"], exam["id"])
+        self.assertEqual(self._pending(shrug.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+        blank = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "   "}, headers=self.doctor,
+        )
+        self.assertEqual(blank.status_code, 400, blank.text)
+
+        ambiguous = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "数量改成 3"}, headers=self.doctor,
+        )
+        self.assertEqual(ambiguous.status_code, 200, ambiguous.text)
+        self.assertFalse(ambiguous.json()["wrote"])
+        self.assertIn("请说清", ambiguous.json()["reply"])
+        self.assertEqual(self._pending(ambiguous.json(), "exam")[0]["id"], exam["id"])
+        self.assertEqual(self._pending(ambiguous.json(), "exam")[0]["proposal"]["items"][0]["quantity"], 1)
+        self.assertEqual(self._pending(ambiguous.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+
+        changed = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "血常规数量改成 2"}, headers=self.doctor,
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertFalse(changed.json()["wrote"])
+        priced_rows = self._pending(changed.json(), "exam")
+        self.assertEqual(len(priced_rows), 1)
+        self.assertNotEqual(priced_rows[0]["id"], exam["id"])
+        self.assertNotIn(exam["id"], [row["id"] for row in changed.json()["messages"]])
+        self.assertEqual(priced_rows[0]["proposal"]["items"][0]["quantity"], 2)
+        self.assertIn("数量 2", priced_rows[0]["content"])
+        self.assertEqual(self._pending(changed.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+        priced = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "血常规单价改成 50"}, headers=self.doctor,
+        )
+        self.assertEqual(priced.status_code, 200, priced.text)
+        exam_now = self._pending(priced.json(), "exam")
+        self.assertEqual(len(exam_now), 1)
+        self.assertEqual(exam_now[0]["proposal"]["items"][0]["quantity"], 2)
+        self.assertEqual(exam_now[0]["proposal"]["items"][0]["unit_price"], 50)
+        self.assertIn("单价 50", exam_now[0]["content"])
+        self.assertEqual(self._pending(priced.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+        refused = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "猫三联数量改成 2"}, headers=self.doctor,
+        )
+        self.assertIn("数量不能改", refused.json()["reply"])
+        self.assertFalse(refused.json()["wrote"])
+        self.assertEqual(self._pending(refused.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+        self.assertEqual(self._pending(refused.json(), "exam")[0]["id"], exam_now[0]["id"])
+
+        saved = self._confirm(exam_now[0]["id"], {})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertTrue(saved.json()["wrote"])
+        compact = [
+            row for row in saved.json()["messages"]
+            if row.get("proposal") and row["proposal"]["kind"] == "exam"
+            and row["proposal"]["status"] == "confirmed"
+        ][-1]
+        self.assertEqual(compact["proposal"]["display"], "compact")
+        self.assertEqual(compact["proposal"]["summary"], "已开：血常规")
+        self.assertEqual(compact["content"], "已开：血常规")
+        self.assertEqual(self._pending(saved.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+        db = SessionLocal()
+        try:
+            exam_row = db.get(ExamOrder, saved.json()["exam_order_id"])
+            stored = json.loads(exam_row.items_json)
+            self.assertEqual(stored[0]["name"], "血常规")
+            self.assertEqual(stored[0].get("quantity", stored[0].get("qty")), 2)
+            self.assertEqual(stored[0]["unit_price"], 50)
+            line = db.query(InvoiceItem).filter(
+                InvoiceItem.ref_type == "exam_order", InvoiceItem.ref_id == exam_row.id,
+            ).one()
+            self.assertEqual(line.quantity, 2)
+            self.assertEqual(line.unit_price, 50)
+            self.assertEqual(line.subtotal, 100)
+            self.assertEqual(db.query(Vaccination).count(), before["vaccines"])
+        finally:
+            db.close()
+        reloaded = self.client.get("/api/staff-miniapp/agent", headers=self.doctor)
+        self.assertEqual(
+            [row["proposal"]["summary"] for row in reloaded.json()["messages"]
+             if row.get("proposal") and row["proposal"].get("status") == "confirmed"
+             and row["proposal"].get("kind") == "exam"][-1],
+            "已开：血常规",
+        )
+        self.assertEqual(self._pending(reloaded.json(), "vaccine")[0]["id"], vaccines[0]["id"])
+
+        typed = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "先不采用"}, headers=self.doctor,
+        )
+        self.assertEqual(typed.status_code, 200, typed.text)
+        self.assertFalse(typed.json()["wrote"])
+        self.assertEqual(self._pending(typed.json(), "vaccine"), [])
+        self.assertNotIn(vaccines[0]["id"], [row["id"] for row in typed.json()["messages"]])
+        self.assertIn("已开：血常规", self._message_text(typed.json()))
+        db = SessionLocal()
+        try:
+            self.assertEqual(db.get(StaffAgentMessage, vaccines[0]["id"]).proposal_status, "dismissed")
+            self.assertEqual(db.query(Vaccination).count(), before["vaccines"])
+        finally:
+            db.close()
+        again = self.client.get("/api/staff-miniapp/agent", headers=self.doctor)
+        self.assertNotIn(vaccines[0]["id"], [row["id"] for row in again.json()["messages"]])
+
+        chart = self._draft("主诉还在观察", {
+            "reply": "记下主诉。",
+            "drafts": [{"kind": "visit_chart", "chief_complaint": "还在观察"}],
+        })
+        chart_id = self._pending(chart.json(), "visit_chart")[0]["id"]
+        switched = self._lock(self.customer_id, self.bare_id)
+        switched_ids = [row["id"] for row in switched.json()["messages"]]
+        self.assertNotIn(chart_id, switched_ids)
+        self.assertIn("已开：血常规", self._message_text(switched.json()))
+        self.assertIn("主诉还在观察", self._message_text(switched.json()))
+        db = SessionLocal()
+        try:
+            self.assertEqual(db.get(StaffAgentMessage, chart_id).proposal_status, "dismissed")
+        finally:
+            db.close()
+        reopened = self.client.get("/api/staff-miniapp/agent", headers=self.doctor)
+        self.assertNotIn(chart_id, [row["id"] for row in reopened.json()["messages"]])
+        self.assertNotIn(vaccines[0]["id"], [row["id"] for row in reopened.json()["messages"]])
+        self.assertIn("已开：血常规", self._message_text(reopened.json()))
+
+        script = self._draft("开个阿莫西林处方，一次一片口服一天两次三天共六片", {
+            "reply": "处方草稿。",
+            "drafts": [],
+        })
+        script_card = self._pending(script.json(), "prescription")[0]
+        blocked = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "单价改成 80"}, headers=self.doctor,
+        )
+        self.assertIn("没有可改的单价", blocked.json()["reply"])
+        self.assertEqual(self._pending(blocked.json(), "prescription")[0]["id"], script_card["id"])
+        self.client.post("/api/staff-miniapp/agent/clear", headers=self.doctor)
+
+    def test_visit_number_in_chat_updates_the_pending_line(self):
+        self._lock(self.customer_id, self.pet_id)
+        drafted = self._draft("给豆豆开血常规", {"reply": "先说明病历。", "drafts": []})
+        card = self._pending(drafted.json(), "exam")[0]
+        self.assertIsNone(card["proposal"]["visit_id"])
+        self.assertIn("回复病历号", card["content"])
+        edited = self.client.post(
+            "/api/staff-miniapp/agent/messages",
+            json={"text": f"病历 #{self.edge_visit_id}"},
+            headers=self.doctor,
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertFalse(edited.json()["wrote"])
+        rows = self._pending(edited.json(), "exam")
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0]["id"], card["id"])
+        self.assertEqual(rows[0]["proposal"]["visit_id"], self.edge_visit_id)
+        self.assertIn(f"病历 #{self.edge_visit_id}", rows[0]["content"])
+        self.assertNotIn(card["id"], [row["id"] for row in edited.json()["messages"]])
+        saved = self._confirm(rows[0]["id"], {})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        db = SessionLocal()
+        try:
+            self.assertEqual(db.get(ExamOrder, saved.json()["exam_order_id"]).visit_id, self.edge_visit_id)
+        finally:
+            db.close()
+
+    def test_same_kind_restatement_keeps_other_pending_kinds(self):
+        from app.services.staff_agent import ensure_session, settle_visible_drafts
+
+        self._lock(self.customer_id, self.single_id)
+        kinds = [
+            "visit_chart", "prescription", "exam", "anesthesia_order", "anesthesia_monitor",
+            "grooming", "sales", "vaccine", "deworming", "appointment",
+        ]
+        db = SessionLocal()
+        try:
+            session = ensure_session(db, "agent_doctor")
+            ids = {}
+            for kind in kinds:
+                row = StaffAgentMessage(
+                    session_id=session.id, role="assistant", content=f"待确认{kind}",
+                    proposal_kind=kind, proposal_status="pending",
+                    proposal_json=json.dumps({
+                        "kind": kind, "items": [{"name": "甲", "drug_name": "甲"}],
+                        "fields": {"item_name": "甲", "chief_complaint": "甲", "service_name": "甲"},
+                    }, ensure_ascii=False),
+                )
+                db.add(row)
+                db.flush()
+                ids[kind] = row.id
+            db.commit()
+            kept = settle_visible_drafts(db, session, "再开一项检查", [{
+                "kind": "exam", "items": [{"name": "乙"}], "fields": {},
+            }])
+            self.assertEqual([row.get("kind") for row in kept], ["exam"])
+            for kind, message_id in ids.items():
+                status = db.get(StaffAgentMessage, message_id).proposal_status
+                self.assertEqual(status, "dismissed" if kind == "exam" else "pending", kind)
+        finally:
+            db.close()
+
+    def test_agent_page_uses_chat_actions_not_a_form(self):
+        page = (ROOT / "miniapp/pages/staff/agent/agent.wxml").read_text(encoding="utf-8")
+        script = (ROOT / "miniapp/pages/staff/agent/agent.js").read_text(encoding="utf-8")
+        self.assertNotIn('bindinput="onField"', page)
+        self.assertNotIn("draft-field", page)
+        self.assertNotIn("先不采用", page)
+        self.assertIn("不采用", page)
+        self.assertIn("ready-confirm", page)
+        self.assertIn("compact-record", page)
+        self.assertIn("<textarea", page)
+        self.assertIn("wx.showModal", script)
+        self.assertIn("确认写入", script)
+        self.assertNotIn("onField", script)
 
 
 if __name__ == "__main__":

@@ -10141,9 +10141,10 @@ async def api_staff_miniapp_agent_message(
     request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
 ):
     from app.services.staff_agent import (
-        AgentDraftError, TurnContext, draft_turn, ensure_session, is_confirmation_only,
-        load_catalog, open_visits_for_pet, recent_messages, record_confirmation_refusal,
-        record_lookup, record_model_failure, record_turn, require_locked, search_customers,
+        AgentDraftError, CONFIRM_REFUSAL, TurnContext, draft_turn, ensure_session,
+        is_confirmation_only, is_dismiss_only, load_catalog, open_visits_for_pet,
+        recent_messages, record_confirmation_refusal, record_dismiss_phrase, record_lookup,
+        record_model_failure, record_turn, require_locked, search_customers, try_apply_chat_edit,
     )
 
     user = _staff_agent_user(request, db)
@@ -10156,7 +10157,7 @@ async def api_staff_miniapp_agent_message(
     if is_confirmation_only(text):
         record_confirmation_refusal(db, session, text)
         _ctx, state = _staff_agent_bundle(db, user, session)
-        state["reply"] = "对话里回复确认不会锁定客户，也不会写入单据。请点页面上的核对按钮。"
+        state["reply"] = CONFIRM_REFUSAL
         state["wrote"] = False
         return state
     if session.locked_at is None or not session.locked_customer_id:
@@ -10180,6 +10181,18 @@ async def api_staff_miniapp_agent_message(
     store = (user.store or "").strip()
     opens = open_visits_for_pet(db, pet, store) if pet is not None else []
     ctx = TurnContext(db, user, session, customer, pet, load_catalog(db, store), text, opens)
+    if is_dismiss_only(text):
+        reply = record_dismiss_phrase(db, session, text)
+        _ctx, state = _staff_agent_bundle(db, user, session)
+        state["reply"] = reply
+        state["wrote"] = False
+        return state
+    edited = try_apply_chat_edit(db, ctx, text)
+    if edited is not None:
+        _ctx, state = _staff_agent_bundle(db, user, session)
+        state["reply"] = edited
+        state["wrote"] = False
+        return state
     try:
         drafted = await draft_turn(db, ctx, recent_messages(db, session))
     except AgentDraftError as exc:
