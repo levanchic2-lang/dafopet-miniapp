@@ -2961,6 +2961,45 @@ def _try_sqlite_migrations() -> None:
                 "ON application_revisions(application_id)"
             ))
 
+            # 员工小程序对话助手：只建新表。草稿确认前不写 visits / prescriptions。
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS staff_agent_sessions ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "visit_id INTEGER NOT NULL REFERENCES visits(id) ON DELETE CASCADE, "
+                "customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL, "
+                "pet_id INTEGER REFERENCES pets(id) ON DELETE SET NULL, "
+                "locked_customer_id INTEGER, "
+                "locked_pet_id INTEGER, "
+                "locked_at DATETIME, "
+                "locked_by VARCHAR(80) DEFAULT '', "
+                "status VARCHAR(20) DEFAULT 'open', "
+                "created_by VARCHAR(80) DEFAULT '', "
+                "created_at DATETIME, "
+                "updated_at DATETIME"
+                ")"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS idx_staff_agent_sessions_visit "
+                "ON staff_agent_sessions(visit_id)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS staff_agent_messages ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "session_id INTEGER NOT NULL REFERENCES staff_agent_sessions(id) ON DELETE CASCADE, "
+                "role VARCHAR(20) DEFAULT 'assistant', "
+                "content TEXT DEFAULT '', "
+                "proposal_kind VARCHAR(30) DEFAULT '', "
+                "proposal_status VARCHAR(20) DEFAULT '', "
+                "proposal_json TEXT DEFAULT '', "
+                "result_ref_id INTEGER, "
+                "created_at DATETIME"
+                ")"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS idx_staff_agent_messages_session "
+                "ON staff_agent_messages(session_id, id)"
+            ))
+
             conn.commit()
     except Exception:
         # 迁移失败不阻塞启动（新库 create_all 已含新列）

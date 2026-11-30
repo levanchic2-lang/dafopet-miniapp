@@ -1,0 +1,99 @@
+<view class="staff-page agent-page {{id && locked && canWrite ? 'has-composer' : ''}}">
+  <view wx:if="{{loading}}" class="staff-loading">正在读取…</view>
+  <view wx:if="{{error}}" class="staff-error">{{error}}</view>
+
+  <block wx:if="{{!loading && !id}}">
+    <view class="staff-section">
+      <view class="staff-eyebrow">今日</view>
+      <view class="staff-title">选择今日病历</view>
+      <view class="staff-desc">只列出今天尚未结束、并且已经关联客户和宠物的病历。助手不会新建病历。</view>
+    </view>
+    <view wx:for="{{visits}}" wx:key="id" class="visit-row" data-id="{{item.id}}" bindtap="openVisit">
+      <view class="visit-title">{{item.pet_name}} · {{item.customer_name}}</view>
+      <view class="visit-sub">病历 #{{item.id}} · {{item.date}}</view>
+      <view class="visit-sub">{{item.summary}}</view>
+    </view>
+    <view wx:if="{{!visits.length}}" class="staff-empty">今天没有可继续书写的病历。请从宠物档案里打开一份进行中的病历。</view>
+  </block>
+
+  <block wx:if="{{!loading && id && identity.visit_id}}">
+    <view class="agent-hero">
+      <view class="staff-eyebrow">病历 #{{identity.visit_id}}</view>
+      <view class="agent-pet">{{identity.pet_name}}</view>
+      <view class="agent-sub">{{identity.customer_name}} · {{identity.pet_species}}{{identity.pet_breed ? ' · ' + identity.pet_breed : ''}} · {{identity.visit_date}} · {{identity.visit_status_label}}</view>
+    </view>
+
+    <view class="identity-card">
+      <view class="identity-row"><text class="identity-label">客户</text><text class="identity-value">{{identity.customer_name}}</text></view>
+      <view class="identity-row"><text class="identity-label">宠物</text><text class="identity-value">{{identity.pet_name}} · {{identity.pet_species}} · {{identity.pet_gender}}</text></view>
+      <view class="identity-row"><text class="identity-label">病历</text><text class="identity-value">#{{identity.visit_id}} · {{identity.visit_status_label}}</text></view>
+    </view>
+
+    <view wx:if="{{!canWrite}}" class="agent-warning">这份病历已结束，或还没有同时关联客户和宠物。只能查看，不能写入。</view>
+    <view wx:elif="{{!locked}}" class="agent-warning">请先核对上面的客户、宠物和病历。锁定之后才能对话。对话里回复「确认」不会保存任何内容。</view>
+    <view wx:else class="locked-note">已锁定这位客户、这只宠物、这份病历。草稿要在下方点确认才会写入。正式开药、扣库存和收费仍走统一开单。</view>
+    <button wx:if="{{canWrite && !locked}}" class="lock-button" bindtap="lockIdentity" loading="{{busy}}" disabled="{{busy}}">核对无误，锁定这位客户和病历</button>
+    <view wx:if="{{canWrite && !llmConfigured}}" class="agent-warning">服务器尚未配置病历整理模型，现在不能生成草稿，也不会写入病历。</view>
+    <view wx:if="{{canWrite && locked && !speechConfigured}}" class="agent-warning">语音转写未配置。可以继续用文字对话。</view>
+
+    <view class="thread">
+      <block wx:for="{{messages}}" wx:key="id" wx:for-index="messageIndex">
+        <view wx:if="{{item.content}}" class="bubble {{item.role === 'user' ? 'user' : ''}}">
+          <view class="bubble-meta">{{item.role === 'user' ? '我' : '助手'}} · {{item.created_at}}</view>
+          <text>{{item.content}}</text>
+        </view>
+
+        <view wx:if="{{item.proposal && item.proposal.kind === 'visit_fields'}}" class="draft-card">
+          <view class="draft-head"><text>病历草稿</text><text>{{item.proposal.status === 'confirmed' ? '已写入' : item.proposal.status === 'dismissed' ? '已放弃' : '待核对'}}</text></view>
+          <view class="draft-field"><view class="draft-label">主诉</view><textarea data-index="{{messageIndex}}" data-field="chief_complaint" value="{{item.form.chief_complaint}}" bindinput="onVisitField" disabled="{{item.proposal.status !== 'pending'}}" maxlength="12000" auto-height/></view>
+          <view class="draft-field"><view class="draft-label">体检</view><textarea data-index="{{messageIndex}}" data-field="physical_exam" value="{{item.form.physical_exam}}" bindinput="onVisitField" disabled="{{item.proposal.status !== 'pending'}}" maxlength="12000" auto-height/></view>
+          <view class="draft-field"><view class="draft-label">诊断</view><textarea data-index="{{messageIndex}}" data-field="diagnosis" value="{{item.form.diagnosis}}" bindinput="onVisitField" disabled="{{item.proposal.status !== 'pending'}}" maxlength="12000" auto-height/></view>
+          <view class="draft-field"><view class="draft-label">处置</view><textarea data-index="{{messageIndex}}" data-field="treatment_plan" value="{{item.form.treatment_plan}}" bindinput="onVisitField" disabled="{{item.proposal.status !== 'pending'}}" maxlength="12000" auto-height/></view>
+          <view class="draft-field"><view class="draft-label">备注</view><textarea data-index="{{messageIndex}}" data-field="notes" value="{{item.form.notes}}" bindinput="onVisitField" disabled="{{item.proposal.status !== 'pending'}}" maxlength="12000" auto-height/></view>
+          <block wx:if="{{item.proposal.status === 'pending'}}">
+            <button class="confirm-button" data-index="{{messageIndex}}" bindtap="confirmVisit" loading="{{busy}}" disabled="{{busy}}">确认写入这份病历</button>
+            <button class="dismiss-button" data-index="{{messageIndex}}" bindtap="dismissProposal" disabled="{{busy}}">先不采用</button>
+          </block>
+        </view>
+
+        <view wx:if="{{item.proposal && item.proposal.kind === 'prescription'}}" class="draft-card">
+          <view class="draft-head"><text>处方草稿</text><text>{{item.proposal.status === 'confirmed' ? '已保存草稿' : item.proposal.status === 'dismissed' ? '已放弃' : '待核对'}}</text></view>
+          <view wx:if="{{item.proposal.status === 'confirmed' && item.proposal.prescription_id}}" class="confirmed-note">处方 #{{item.proposal.prescription_id}} 已保存为草稿。没有绑定库存，没有扣库存，也没有生成收费单。</view>
+          <view wx:for="{{item.form.items}}" wx:for-item="drug" wx:for-index="drugIndex" wx:key="drugIndex" class="drug-card">
+            <view class="drug-title">药品 {{drugIndex + 1}}</view>
+            <view class="draft-field"><view class="draft-label">药名</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="drug_name" value="{{drug.drug_name}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">途径</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="route" value="{{drug.route}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">单次剂量</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="dose_amount" type="digit" value="{{drug.dose_amount}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">剂量单位</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="dose_unit" value="{{drug.dose_unit}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">每天几次</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="times_per_day" type="digit" value="{{drug.times_per_day}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">天数</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="duration_days" value="{{drug.duration_days}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">客户可见用法</view><textarea data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="instructions" value="{{drug.instructions}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}" auto-height maxlength="1000"/></view>
+            <view class="draft-field"><view class="draft-label">数量</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="quantity_num" type="digit" value="{{drug.quantity_num}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+            <view class="draft-field"><view class="draft-label">数量单位</view><input data-index="{{messageIndex}}" data-drug-index="{{drugIndex}}" data-field="quantity_unit" value="{{drug.quantity_unit}}" bindinput="onDrugField" disabled="{{item.proposal.status !== 'pending'}}"/></view>
+          </view>
+          <view class="draft-field"><view class="draft-label">整方备注</view><textarea data-index="{{messageIndex}}" data-field="notes" value="{{item.form.notes}}" bindinput="onRxNotes" disabled="{{item.proposal.status !== 'pending'}}" auto-height maxlength="2000"/></view>
+          <block wx:if="{{item.proposal.status === 'pending'}}">
+            <button class="confirm-button" data-index="{{messageIndex}}" bindtap="confirmPrescription" loading="{{busy}}" disabled="{{busy}}">确认保存处方草稿</button>
+            <button class="dismiss-button" data-index="{{messageIndex}}" bindtap="dismissProposal" disabled="{{busy}}">先不采用</button>
+          </block>
+        </view>
+      </block>
+      <view wx:if="{{locked && !messages.length}}" class="staff-empty">可以直接说主诉、体检、诊断，或说药名、途径、剂量、频次、天数和数量。</view>
+    </view>
+  </block>
+</view>
+
+<view wx:if="{{id && locked && canWrite}}" class="composer">
+  <view wx:if="{{recording}}" class="recording-panel">
+    <view class="recording-label">正在听写，结束后会填进输入框，不会直接发送</view>
+    <view class="recording-time">{{elapsedLabel}}</view>
+    <button class="stop-button" bindtap="stopRecording">结束听写</button>
+  </view>
+  <block wx:else>
+    <textarea value="{{draftText}}" bindinput="onDraft" maxlength="4000" placeholder="用文字说明病历或处方。回复确认不会保存。" auto-height disabled="{{busy}}"/>
+    <view class="composer-actions">
+      <button class="voice-button" bindtap="startRecording" loading="{{startingRecording}}" disabled="{{busy || startingRecording || !speechConfigured}}">语音</button>
+      <button class="send-button" bindtap="sendText" loading="{{busy}}" disabled="{{busy || !draftText}}">发送</button>
+    </view>
+  </block>
+</view>
