@@ -77,7 +77,7 @@
           </block>
         </view>
       </block>
-      <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要写的病历、处方、麻醉、美容、商品、疫苗、驱虫。认成哪一种，就给出草稿。</view>
+      <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要写的病历、处方、麻醉、美容、商品、疫苗、驱虫、预约。认成哪一种，就给出草稿，点确认才写入。</view>
       <view class="thread-end"></view>
     </view>
   </block>

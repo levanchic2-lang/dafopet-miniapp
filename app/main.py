@@ -11037,13 +11037,13 @@ def _normalize_staff_beauty_service(
     return normalized_category, service_name
 
 
-@app.post("/api/staff-miniapp/appointments")
-async def api_staff_miniapp_appointment_create(
-    request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
-):
-    user = _staff_miniapp_user(request, db)
-    customer_id = int((payload or {}).get("customer_id") or 0)
-    pet_id = int((payload or {}).get("pet_id") or 0)
+def _staff_prepare_appointment_write(
+    db: Session, user: AdminUser, payload: dict,
+) -> tuple[dict, Customer, Pet, int | None]:
+    """员工端日历新建预约的校验。不写入。对话确认和日历接口共用。"""
+    payload = payload or {}
+    customer_id = int(payload.get("customer_id") or 0)
+    pet_id = int(payload.get("pet_id") or 0)
     customer = db.get(Customer, customer_id) if customer_id else None
     pet = db.get(Pet, pet_id) if pet_id else None
     if not customer or not pet or pet.customer_id != customer.id:
@@ -11051,17 +11051,17 @@ async def api_staff_miniapp_appointment_create(
     own_store = (user.store or "").strip()
     if own_store and pet.store not in (None, "", own_store):
         raise HTTPException(403, "该宠物不属于当前门店")
-    full_store = _staff_selected_store(user, str((payload or {}).get("store") or ""))
+    full_store = _staff_selected_store(user, str(payload.get("store") or ""))
     fields = _assert_appointment_fields(
-        category=str((payload or {}).get("category") or ""),
-        service_name=str((payload or {}).get("service_name") or ""),
+        category=str(payload.get("category") or ""),
+        service_name=str(payload.get("service_name") or ""),
         customer_name=customer.name or "未命名客户", phone=customer.phone or "",
         pet_name=pet.name or "未命名宠物", pet_gender=pet.gender or "unknown",
         store=full_store,
-        appointment_date=str((payload or {}).get("appointment_date") or ""),
-        appointment_time=str((payload or {}).get("appointment_time") or ""),
-        notes=str((payload or {}).get("notes") or ""),
-        duration_minutes=str((payload or {}).get("duration_minutes") or "30"),
+        appointment_date=str(payload.get("appointment_date") or ""),
+        appointment_time=str(payload.get("appointment_time") or ""),
+        notes=str(payload.get("notes") or ""),
+        duration_minutes=str(payload.get("duration_minutes") or "30"),
     )
     if fields["category"] in _BEAUTY_TRACK:
         fields["category"], fields["service_name"] = _normalize_staff_beauty_service(
@@ -11108,6 +11108,14 @@ async def api_staff_miniapp_appointment_create(
     )
     if conflict:
         raise HTTPException(400, f"时间冲突：{conflict.appointment_time} 已有预约（{conflict.pet_name or conflict.customer_name}）")
+    return fields, customer, pet, related_id
+
+
+def _staff_create_appointment(
+    db: Session, user: AdminUser, payload: dict, *, commit: bool = True,
+) -> Appointment:
+    """写入一条员工端日历预约。校验与日历新建接口相同。commit=False 时由调用方提交。"""
+    fields, customer, pet, related_id = _staff_prepare_appointment_write(db, user, payload)
     row = Appointment(
         category=fields["category"], status=AppointmentStatus.confirmed.value,
         service_name=fields["service_name"], customer_name=fields["customer_name"],
@@ -11126,11 +11134,22 @@ async def api_staff_miniapp_appointment_create(
         application_id=row.related_application_id,
         detail=json.dumps({"appointment_id": row.id, "category": row.category, "store": row.store}, ensure_ascii=False),
     ))
-    db.commit()
-    try:
-        notify_appointment_event(db, row, "confirmed")
-    except Exception as _e:
-        logger.warning("[wechat] staff appointment create push failed: %s", _e)
+    if commit:
+        db.commit()
+        try:
+            notify_appointment_event(db, row, "confirmed")
+        except Exception as _e:
+            logger.warning("[wechat] staff appointment create push failed: %s", _e)
+    return row
+
+
+@app.post("/api/staff-miniapp/appointments")
+async def api_staff_miniapp_appointment_create(
+    request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    user = _staff_miniapp_user(request, db)
+    row = _staff_create_appointment(db, user, payload or {}, commit=True)
+    pet = db.get(Pet, row.pet_id) if row.pet_id else None
     return {"ok": True, "appointment": _staff_appointment_payload(row, pet)}
 
 

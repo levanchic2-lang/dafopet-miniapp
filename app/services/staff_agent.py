@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import or_
@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     AnesthesiaOrder,
     AnesthesiaOrderItem,
+    Appointment,
     AuditLog,
     Customer,
     InventoryItem,
@@ -59,7 +60,6 @@ _VISIT_TYPE_ZH = {
 }
 _CHART_KINDS = {"visit_chart", "prescription"}
 _DEFERRED = {
-    "appointment": "新建预约要校验配额和重复，这一期请仍在日历里开。",
     "followup": "随访必须先选定模板，这一期请仍在随访页安排。",
     "exam": "检查开单走统一开单，对话不调用那条接口。",
     "exam_report": "检查报告仍在电脑端上传，对话不接收。",
@@ -77,8 +77,10 @@ _CONFIRM_ONLY = re.compile(
 )
 _CONFIRM_SUFFIX = "草稿在下方。请核对客户、宠物、项目、数量和价格，点页面上的确认才会写入。对话里回复确认不会保存。"
 _NO_CARD = "这次没有生成待确认卡片，没有任何单据被写入。"
-_BOOKING_LINE = "这一期不能在对话里新建预约或订时间段，请到日历里开。对话里没有预约草稿。"
 _GROOMING_MISS = "没能生成美容草稿。请说出当前门店在售的服务名称，系统不会编造项目。"
+_CALENDAR_DEFERRAL = re.compile(
+    r"日历|不能在对话里|没有预约草稿|这一期(?:还)?不能|订时间段"
+)
 _BOOKING_TEXT = re.compile(r"预约|(?<![大])(?:约|订|排).{0,4}(?:时间|时段)")
 _APPOINTMENT_CLAIM = re.compile(r"预约.{0,24}(?:草稿|已整理|已准备|准备好|在下方|卡片)|(?:草稿|卡片).{0,12}预约")
 _CARD_CLAIM = re.compile(
@@ -109,12 +111,12 @@ STAFF_AGENT_SYSTEM = """你是宠物医院员工小程序里的对话助手。�
 3. 员工只回复「确认」「是」「好」时，drafts 必须是空数组，reply 请对方去点页面上的核对按钮。
 4. 管控药、麻醉药、精神药品不要放进 prescription 或 sales。可以放进 anesthesia_order 的计划用药。不要生成实际给药、开瓶、结束监护。
 5. 不要生成检查报告、收款、退款、发药、作废、删除。
-6. 系统这一期能办理的 kind 只有：visit_chart、prescription、anesthesia_order、anesthesia_monitor、grooming、sales、vaccine、deworming。其它诉求只在 reply 里说明还不能办，不要编一种新 kind。
+6. 系统能办理的 kind 有：visit_chart、prescription、anesthesia_order、anesthesia_monitor、grooming、sales、vaccine、deworming、appointment。其它诉求只在 reply 里说明还不能办，不要编一种新 kind。
 7. 病历要分开填主诉、体格检查、诊断、治疗计划、备注。没说到的栏目留空字符串。员工明确说新建病历时，visit_chart 里 create_new 设为 true。
 8. reply 用简短中文，不要写客户电话、住址或证件号，不要使用 Markdown。
 9. 只输出一个 JSON 对象。
-10. 新建预约、订时间段这一期不能在对话里办理。reply 直接请员工到日历开，不要说预约草稿已准备，drafts 里不要放 appointment。
-11. 美容、洗澡、商品、疫苗、驱虫的名称必须来自 catalog_names，对不上就不要输出该 kind。reply 说明没能生成草稿，请员工改说店内真实项目。不要说草稿已整理，也不要让员工到下方卡片里补项目。
+10. 员工要预约、订时间段时输出 appointment。这是日历占时段，不是美容开单，不要改写成 grooming。service 用员工原话里的项目，不要改成库存商品名，也不要编项目。appointment_date 用北京时间 YYYY-MM-DD，今天见 payload 的 today_beijing。appointment_time 用 24 小时 HH:MM，下午6点写成 18:00。日期、时间或项目没说清就留空，不要编。员工明确还要开美容单时，可以另给一份 grooming，两张草稿分开。
+11. 美容单、商品、疫苗、驱虫的名称必须来自 catalog_names，对不上就不要输出该 kind。reply 说明没能生成草稿，请员工改说店内真实项目。不要说草稿已整理，也不要让员工到下方卡片里补项目。预约项目看 appointment_services，对不上不要改名。
 
 JSON：
 {"reply":"","drafts":[]}
@@ -128,6 +130,7 @@ grooming：{"kind":"grooming","groomer_name":"","assistant_name":"","notes":"","
 sales：{"kind":"sales","notes":"","items":[{"name":"","quantity":1,"unit_price":0}]}
 vaccine：{"kind":"vaccine","name":"","vaccine_type":"","vet_name":"","dose_number":1,"batch_no":"","notes":"","is_free":false,"unit_price":0}
 deworming：{"kind":"deworming","name":"","deworm_type":"","vet_name":"","weight_kg":0,"dose":"","quantity":1,"unit_price":0,"batch_no":"","notes":""}
+appointment：{"kind":"appointment","appointment_date":"","appointment_time":"","service":"","notes":""}
 """
 
 
@@ -945,6 +948,408 @@ def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[st
     return proposal, warnings
 
 
+_WASH_ALIASES = ("洗澡", "洗护", "洗个澡", "洗浴", "洗澡服务", "洗")
+_GROOM_ALIASES = ("美容造型", "造型")
+_TNR_ALIASES = ("tnr手术安排", "tnr手术", "tnr", "绝育放归")
+_SERVICE_ALIASES = {
+    "疫苗": "疫苗/驱虫",
+    "驱虫": "疫苗/驱虫",
+    "打疫苗": "疫苗/驱虫",
+    "接种": "疫苗/驱虫",
+    "绝育": "绝育手术",
+    "骨科": "骨科手术",
+    "软组织": "软组织手术",
+    "眼科": "眼科手术",
+    "神经外科": "神经外科手术",
+}
+_APPT_CATEGORY_ZH = {
+    "washcare": "洗护", "grooming": "造型", "beauty": "美容",
+    "outpatient": "门诊", "surgery": "手术", "tnr": "TNR",
+}
+_CN_DIGIT = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CLOCK_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
+_SPOKEN_CLOCK_RE = re.compile(
+    r"(凌晨|早上|清晨|上午|中午|下午|傍晚|晚上|今晚)?"
+    r"([0-2]?\d|十[一二三]?|[一二两三四五六七八九])"
+    r"(?:点|时|:)"
+    r"(半|[0-5]?\d)?"
+    r"分?"
+)
+_DATE_ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DATE_MD_RE = re.compile(r"(\d{1,2})月(\d{1,2})日")
+_TIME_STRIP_RE = re.compile(
+    r"(?:凌晨|早上|清晨|上午|中午|下午|傍晚|晚上|今晚)?"
+    r"(?:[01]?\d|2[0-3]|十[一二三]?|[一二两三四五六七八九])"
+    r"(?:点|时|:)"
+    r"(?:半|[0-5]\d)?"
+    r"分?"
+)
+_BOOKING_FLUFF_RE = re.compile(r"预约|帮我|一下|想要|想|要|给|请|的|做|帮|开一张|另外")
+
+
+def _cn_hour(token: str) -> int | None:
+    text = (token or "").strip()
+    if text.isdigit():
+        value = int(text)
+        return value if 0 <= value <= 23 else None
+    if text in _CN_DIGIT:
+        return _CN_DIGIT[text]
+    if text == "十":
+        return 10
+    if text.startswith("十") and len(text) == 2 and text[1] in _CN_DIGIT:
+        return 10 + _CN_DIGIT[text[1]]
+    if "十" in text:
+        left, right = text.split("十", 1)
+        if left in _CN_DIGIT and (right == "" or right in _CN_DIGIT):
+            return _CN_DIGIT[left] * 10 + (_CN_DIGIT[right] if right else 0)
+    return None
+
+
+def _apply_day_period(period: str, hour: int, minute: int) -> str | None:
+    if period in {"下午", "傍晚", "晚上", "今晚"} and hour < 12:
+        hour += 12
+    elif period in {"凌晨", "早上", "清晨", "上午"} and hour == 12:
+        hour = 0
+    elif period == "中午" and hour < 11:
+        hour += 12
+    if hour > 23 or minute > 59:
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _clocks_in(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _CLOCK_RE.finditer(text or ""):
+        found.append(f"{int(match.group(1)):02d}:{int(match.group(2)):02d}")
+    for match in _SPOKEN_CLOCK_RE.finditer(text or ""):
+        raw = match.group(0)
+        if ":" in raw and _CLOCK_RE.search(raw):
+            continue
+        hour = _cn_hour(match.group(2) or "")
+        if hour is None:
+            continue
+        period = match.group(1) or ""
+        minute_token = match.group(3) or ""
+        if minute_token == "半":
+            minute = 30
+        elif minute_token.isdigit():
+            minute = int(minute_token)
+        else:
+            minute = 0
+        if not period and ":" not in raw and hour < 13:
+            continue
+        clock = _apply_day_period(period, hour, minute)
+        if clock:
+            found.append(clock)
+    unique: list[str] = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def _one_clock(text: str) -> str:
+    clocks = _clocks_in(text)
+    if len(clocks) == 1:
+        return clocks[0]
+    return ""
+
+
+def _dates_in(text: str) -> list[str]:
+    today = beijing_today()
+    found: list[str] = []
+    raw = text or ""
+    if "大后天" in raw:
+        found.append((today + timedelta(days=3)).isoformat())
+        raw = raw.replace("大后天", " ")
+    if "后天" in raw:
+        found.append((today + timedelta(days=2)).isoformat())
+    if "明天" in raw:
+        found.append((today + timedelta(days=1)).isoformat())
+    if "今天" in raw or "今日" in raw:
+        found.append(today.isoformat())
+    for token in _DATE_ISO_RE.findall(text or ""):
+        try:
+            datetime.strptime(token, "%Y-%m-%d")
+        except ValueError:
+            continue
+        found.append(token)
+    for month, day in _DATE_MD_RE.findall(text or ""):
+        try:
+            found.append(datetime(today.year, int(month), int(day)).date().isoformat())
+        except ValueError:
+            continue
+    unique: list[str] = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def _one_date(text: str) -> str:
+    dates = _dates_in(text)
+    if len(dates) == 1:
+        return dates[0]
+    return ""
+
+
+def _bounded_phrase(needle: str, text: str) -> bool:
+    if not needle or not text:
+        return False
+    start = 0
+    while True:
+        index = text.find(needle, start)
+        if index < 0:
+            return False
+        before = text[index - 1] if index else ""
+        after = text[index + len(needle)] if index + len(needle) < len(text) else ""
+        if before and re.match(r"[\u4e00-\u9fffA-Za-z0-9]", before):
+            start = index + 1
+            continue
+        if after and re.match(r"[\u4e00-\u9fffA-Za-z0-9]", after):
+            start = index + 1
+            continue
+        return True
+
+
+def _calendar_entries() -> list[dict[str, Any]]:
+    from app.main import _appointment_catalog
+
+    rows = []
+    for category in _appointment_catalog().get("categories") or []:
+        cat_value = str(category.get("value") or "")
+        for service in category.get("services") or []:
+            name = str(service.get("name") or "").strip()
+            if not name:
+                continue
+            kind = cat_value
+            if name.endswith("洗护"):
+                kind = "washcare"
+            elif name.endswith("造型"):
+                kind = "grooming"
+            rows.append({
+                "category": kind,
+                "name": name,
+                "duration": int(service.get("duration_minutes") or 30),
+            })
+    return rows
+
+
+def _appointment_service_names() -> list[str]:
+    return [row["name"] for row in _calendar_entries()]
+
+
+def _service_needles() -> list[str]:
+    names = _appointment_service_names()
+    aliases = list(_WASH_ALIASES) + list(_GROOM_ALIASES) + list(_TNR_ALIASES) + list(_SERVICE_ALIASES)
+    return sorted({item for item in names + aliases if item}, key=len, reverse=True)
+
+
+def _strip_booking_text(text: str) -> str:
+    cleaned = _TIME_STRIP_RE.sub(" ", text or "")
+    cleaned = _DATE_ISO_RE.sub(" ", cleaned)
+    cleaned = _DATE_MD_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"大后天|后天|明天|今天|今日", " ", cleaned)
+    cleaned = _BOOKING_FLUFF_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _extract_service_candidates(text: str) -> list[str]:
+    cleaned = _strip_booking_text(text)
+    if not cleaned:
+        return []
+    hits = []
+    scratch = cleaned
+    folded = {needle.casefold(): needle for needle in _service_needles()}
+    for needle in _service_needles():
+        if _bounded_phrase(needle, scratch) or _bounded_phrase(needle.casefold(), scratch.casefold()):
+            hits.append(folded.get(needle.casefold(), needle))
+            scratch = re.sub(re.escape(needle), " ", scratch, flags=re.IGNORECASE)
+    if hits:
+        unique = []
+        for item in hits:
+            if item not in unique:
+                unique.append(item)
+        return unique
+    return [cleaned] if cleaned else []
+
+
+def _species_mark(pet: Pet | None) -> str:
+    species = ((pet.species if pet else "") or "").strip().lower()
+    return {"cat": "猫", "dog": "犬"}.get(species, "")
+
+
+def match_calendar_service(spoken: str, pet: Pet | None) -> tuple[dict | None, str]:
+    """按日历目录唯一对应预约项目。对不上就说明原因，不编造。"""
+    text = re.sub(r"\s+", "", (spoken or "").strip())
+    if not text:
+        return None, "请说明要预约的项目。没有编造服务，也没有生成预约卡片。"
+    entries = _calendar_entries()
+    by_name = {row["name"]: row for row in entries}
+    folded = text.casefold()
+    exact = next((row for row in entries if row["name"].casefold() == folded), None)
+    if exact is not None:
+        return _beauty_species_gate(exact, pet)
+    if folded in {item.casefold() for item in _WASH_ALIASES}:
+        return _beauty_alias("洗护", pet)
+    if folded in {item.casefold() for item in _GROOM_ALIASES}:
+        return _beauty_alias("造型", pet)
+    if folded in {item.casefold() for item in _TNR_ALIASES}:
+        target = by_name.get("TNR 手术安排")
+        if target:
+            return dict(target), ""
+        return {"category": "tnr", "name": "TNR 手术安排", "duration": 60}, ""
+    alias_name = _SERVICE_ALIASES.get(text)
+    if alias_name and alias_name in by_name:
+        return dict(by_name[alias_name]), ""
+    prefixes = [row for row in entries if row["name"].startswith(text) and len(text) >= 2]
+    if len(prefixes) == 1:
+        return _beauty_species_gate(prefixes[0], pet)
+    if len(prefixes) > 1:
+        return None, f"「{text}」对应到多项日历预约，没有生成预约卡片。请说得更具体。"
+    return None, f"「{text}」对不上日历里的预约项目，没有生成预约卡片。请改说日历中的项目，例如洗澡、体检或绝育手术。"
+
+
+def _beauty_alias(kind: str, pet: Pet | None) -> tuple[dict | None, str]:
+    mark = _species_mark(pet)
+    if mark not in {"猫", "犬"}:
+        return None, "宠物档案不是猫或犬，没法在日历里对应洗护或造型，没有生成预约卡片。"
+    name = f"{mark}{kind}"
+    duration = 60 if mark == "猫" else 90
+    category = "washcare" if kind == "洗护" else "grooming"
+    return {"category": category, "name": name, "duration": duration}, ""
+
+
+def _beauty_species_gate(entry: dict, pet: Pet | None) -> tuple[dict | None, str]:
+    name = entry["name"]
+    if name not in {"猫洗护", "猫造型", "犬洗护", "犬造型"}:
+        return dict(entry), ""
+    mark = _species_mark(pet)
+    if mark not in {"猫", "犬"}:
+        return None, "宠物档案不是猫或犬，没法在日历里对应洗护或造型，没有生成预约卡片。"
+    if not name.startswith(mark):
+        return None, f"该宠物档案为{mark}，请选择{mark}洗护或{mark}造型。没有生成预约卡片。"
+    category = "grooming" if name.endswith("造型") else "washcare"
+    duration = 60 if mark == "猫" else 90
+    return {"category": category, "name": name, "duration": duration}, ""
+
+
+def _appointment_store(ctx: TurnContext, raw: dict) -> tuple[str, str]:
+    from app.main import _STORE_FULL_TO_SHORT, _STORE_SHORT_TO_FULL
+
+    if ctx.store:
+        full = _STORE_SHORT_TO_FULL.get(ctx.store, ctx.store)
+        return full, _STORE_FULL_TO_SHORT.get(full, ctx.store)
+    blob = f"{_plain(raw.get('store'), 80)} {ctx.doctor_text or ''}"
+    found = []
+    for short, full in _STORE_SHORT_TO_FULL.items():
+        if short in blob or full in blob:
+            found.append(full)
+    unique = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    if len(unique) == 1:
+        full = unique[0]
+        return full, _STORE_FULL_TO_SHORT.get(full, full)
+    return "", ""
+
+
+def _resolve_appointment_parts(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.customer is None:
+        return None, ["预约前请先锁定客户。"]
+    if ctx.pet is None:
+        return None, ["预约前请先点选一只宠物。"]
+    spoken = _plain(raw.get("service") or raw.get("service_name"), 120)
+    if not spoken:
+        candidates = _extract_service_candidates(ctx.doctor_text or "")
+        if len(candidates) > 1:
+            return None, ["这句话里有多项预约项目，没有生成预约卡片。请只说一个。"]
+        spoken = candidates[0] if candidates else ""
+    matched, reason = match_calendar_service(spoken, ctx.pet)
+    if matched is None:
+        return None, [reason]
+    explicit_date = _plain(raw.get("appointment_date") or raw.get("date"), 40)
+    explicit_time = _plain(raw.get("appointment_time") or raw.get("time"), 40)
+    appointment_date = _one_date(explicit_date) if explicit_date else _one_date(ctx.doctor_text or "")
+    appointment_time = _one_clock(explicit_time) if explicit_time else _one_clock(ctx.doctor_text or "")
+    if explicit_date and not appointment_date:
+        return None, ["预约日期没听清。请说今天、明天或具体日期，没有编造日期，也没有生成预约卡片。"]
+    if explicit_time and not appointment_time:
+        return None, ["预约时间没听清。请说下午6点这样的具体时刻，没有编造时间，也没有生成预约卡片。"]
+    if not appointment_date:
+        return None, ["请补充预约日期。没有编造日期，也没有生成预约卡片。"]
+    if not appointment_time:
+        return None, ["请补充预约时间。没有编造时间，也没有生成预约卡片。"]
+    full_store, short_store = _appointment_store(ctx, raw)
+    if not full_store:
+        return None, ["请说明预约门店（东环店或横岗店）。没有生成预约卡片。"]
+    duration = matched["duration"]
+    raw_duration = raw.get("duration_minutes")
+    if raw_duration not in (None, ""):
+        try:
+            duration = int(raw_duration)
+        except (TypeError, ValueError):
+            duration = matched["duration"]
+    return {
+        "category": matched["category"],
+        "category_label": _APPT_CATEGORY_ZH.get(matched["category"], matched["category"]),
+        "service_name": matched["name"],
+        "appointment_date": appointment_date,
+        "appointment_time": appointment_time,
+        "duration_minutes": duration,
+        "store": full_store,
+        "store_label": short_store,
+        "notes": _plain(raw.get("notes"), 2000),
+        "customer_name": ctx.customer.name or "未命名客户",
+        "pet_name": ctx.pet.name or "未命名宠物",
+    }, []
+
+
+def _appointment_effect(parts: dict) -> str:
+    return (
+        f"确认后按日历预约写入：{parts['customer_name']}，{parts['pet_name']}，"
+        f"{parts['store_label']}，{parts['appointment_date']} {parts['appointment_time']}，"
+        f"{parts['service_name']}，{parts['duration_minutes']}分钟。"
+        "只占时间段，不开美容单或商品单，不生成收费单，不扣库存，不自动收款。"
+    )
+
+
+def prepare_appointment(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    parts, warnings = _resolve_appointment_parts(ctx, raw if isinstance(raw, dict) else {})
+    if parts is None:
+        return None, warnings
+    proposal = _base_proposal("appointment", "新建预约", _appointment_effect(parts), "确认预约")
+    proposal["fields"] = {
+        "customer_name": parts["customer_name"],
+        "pet_name": parts["pet_name"],
+        "store": parts["store"],
+        "store_label": parts["store_label"],
+        "category": parts["category"],
+        "category_label": parts["category_label"],
+        "service_name": parts["service_name"],
+        "appointment_date": parts["appointment_date"],
+        "appointment_time": parts["appointment_time"],
+        "duration_minutes": str(parts["duration_minutes"]),
+        "notes": parts["notes"],
+    }
+    proposal["field_specs"] = [
+        _spec("customer_name", "客户", True),
+        _spec("pet_name", "宠物", True),
+        _spec("store_label", "门店", True),
+        _spec("category_label", "类型", True),
+        _spec("service_name", "项目", True),
+        _spec("appointment_date", "日期"),
+        _spec("appointment_time", "时间"),
+        _spec("duration_minutes", "时长分钟"),
+        _spec("notes", "备注"),
+    ]
+    return proposal, warnings
+
+
 PREPARERS = {
     "visit_chart": prepare_visit_chart,
     "prescription": prepare_prescription,
@@ -954,6 +1359,7 @@ PREPARERS = {
     "sales": prepare_sales,
     "vaccine": prepare_vaccine,
     "deworming": prepare_deworming,
+    "appointment": prepare_appointment,
 }
 
 
@@ -986,10 +1392,18 @@ def _asks_for_booking(staff_text: str, drafts: list[dict], model_reply: str) -> 
     return bool(_APPOINTMENT_CLAIM.search(model_reply or ""))
 
 
-def _drop_appointment_claims(text: str) -> str:
+def _drop_matching_sentences(text: str, pattern: re.Pattern) -> str:
     parts = re.split(r"(?<=[。！？\n])", text or "")
-    kept = [part for part in parts if part and not _APPOINTMENT_CLAIM.search(part)]
+    kept = [part for part in parts if part and not pattern.search(part)]
     return "".join(kept).strip()
+
+
+def _drop_appointment_claims(text: str) -> str:
+    return _drop_matching_sentences(text, _APPOINTMENT_CLAIM)
+
+
+def _drop_calendar_deferral(text: str) -> str:
+    return _drop_matching_sentences(text, _CALENDAR_DEFERRAL)
 
 
 def settle_turn_reply(
@@ -1004,43 +1418,45 @@ def settle_turn_reply(
 ) -> str:
     """没有真正落卡的草稿，不能对员工说卡片已经备好。
 
-    预约仍延期到日历。美容项目对不上目录时，要说明没生成草稿，并请对方使用店内真实名称。
+    预约卡已经生成时，可以告诉员工草稿在下方。没生成卡时，不说草稿已备好，也不再把员工支去日历。
+    美容项目对不上目录时，要说明没生成草稿，并请对方使用店内真实名称。
     """
     raw_reply = model_reply or ""
     booking = _asks_for_booking(staff_text, drafts, raw_reply)
     has_grooming = any(row.get("kind") == "grooming" for row in proposals)
+    has_appointment = any(row.get("kind") == "appointment" for row in proposals)
     claimed = bool(_CARD_CLAIM.search(raw_reply))
     if has_grooming:
         grooming_unmatched = False
     elif grooming_unmatched or (
-        allow_grooming_claim and (
+        allow_grooming_claim and not has_appointment and (
             _GROOMING_CLAIM.search(raw_reply) or (_GROOMING_REQUEST.search(staff_text or "") and claimed)
         )
     ):
         grooming_unmatched = True
+
+    def with_warnings(reply: str) -> str:
+        for warning in warnings:
+            if warning:
+                reply = _append_unique(reply, warning)
+        return reply
+
     if proposals:
-        reply = _drop_appointment_claims(_plain(raw_reply, 2000))
+        reply = _plain(raw_reply, 2000)
+        reply = _drop_calendar_deferral(reply) if has_appointment else _drop_appointment_claims(reply)
+        if booking and not has_appointment:
+            reply = _drop_calendar_deferral(reply)
         if not reply:
             reply = "草稿已整理，请在页面上核对后再确认。"
-        if booking:
-            reply = _append_unique(reply, _BOOKING_LINE)
         if grooming_unmatched:
             reply = _append_unique(reply, _GROOMING_MISS)
-        for warning in warnings:
-            if booking and warning == _DEFERRED["appointment"]:
-                continue
-            reply = _append_unique(reply, warning)
-        return _append_unique(reply, _CONFIRM_SUFFIX)
+        return _append_unique(with_warnings(reply), _CONFIRM_SUFFIX)
 
     lines: list[str] = []
-    if booking:
-        lines.append(_BOOKING_LINE)
     if grooming_unmatched:
         lines.append(_GROOMING_MISS)
     for warning in warnings:
         if not warning:
-            continue
-        if booking and warning == _DEFERRED["appointment"]:
             continue
         if any(warning in line or line in warning for line in lines):
             continue
@@ -1048,6 +1464,10 @@ def settle_turn_reply(
     if booking or grooming_unmatched or claimed:
         lines.append(_NO_CARD)
     honest = "" if claimed else _plain(raw_reply, 2000)
+    if booking or claimed:
+        honest = _drop_appointment_claims(honest)
+    if booking:
+        honest = _drop_calendar_deferral(honest)
     if honest:
         reply = honest
         for line in lines:
@@ -1089,6 +1509,9 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
             "breed": pet.breed if pet else "",
             "open_visits": opens,
         },
+        "today_beijing": beijing_today().isoformat(),
+        "timezone": "Asia/Shanghai",
+        "appointment_services": _appointment_service_names(),
         "catalog_names": {
             "grooming": _names_for_prompt(ctx.catalog["grooming"]),
             "goods": _names_for_prompt(ctx.catalog["goods"]),
@@ -1118,8 +1541,11 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
     proposals = []
     warnings: list[str] = []
     grooming_dropped = False
+    saw_appointment = False
     for raw in drafts:
         kind = str(raw.get("kind") or "").strip()
+        if kind == "appointment":
+            saw_appointment = True
         if kind in _DEFERRED:
             warnings.append(_DEFERRED[kind])
             continue
@@ -1133,6 +1559,16 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
             proposals.append(proposal)
         elif kind == "grooming" and ctx.pet is not None:
             grooming_dropped = True
+    has_appointment = any(row.get("kind") == "appointment" for row in proposals)
+    if (
+        not has_appointment
+        and not saw_appointment
+        and _BOOKING_TEXT.search(ctx.doctor_text or "")
+    ):
+        proposal, extra = prepare_appointment(ctx, {})
+        warnings.extend(extra)
+        if proposal:
+            proposals.append(proposal)
     grooming_unmatched = grooming_dropped and not any(row.get("kind") == "grooming" for row in proposals)
     reply = settle_turn_reply(
         str(data.get("reply") or ""),
@@ -1601,6 +2037,61 @@ def quote_deworming(db: Session, fields: dict) -> dict[str, Any]:
     return {"effect": effect, "lines": [line], "creates_invoice": creates}
 
 
+def _appointment_payload(ctx: TurnContext, fields: dict) -> dict:
+    spoken = _plain(fields.get("service_name"), 120)
+    matched, reason = match_calendar_service(spoken, ctx.pet)
+    if matched is None:
+        raise AgentDraftError(reason or "预约项目对不上日历，没有写入。")
+    if ctx.customer is None or ctx.pet is None:
+        raise AgentDraftError("请先点选客户和宠物")
+    duration = fields.get("duration_minutes") or matched["duration"]
+    return {
+        "customer_id": ctx.customer.id,
+        "pet_id": ctx.pet.id,
+        "category": matched["category"],
+        "service_name": matched["name"],
+        "store": _plain(fields.get("store"), 120),
+        "appointment_date": _plain(fields.get("appointment_date"), 20),
+        "appointment_time": _plain(fields.get("appointment_time"), 20),
+        "duration_minutes": str(duration or matched["duration"]),
+        "notes": _plain(fields.get("notes"), 2000),
+    }
+
+
+def _calendar_error(exc) -> AgentDraftError:
+    from fastapi import HTTPException
+
+    if isinstance(exc, AgentDraftError):
+        return exc
+    if isinstance(exc, HTTPException):
+        detail = exc.detail if isinstance(exc.detail, str) else "预约没有写入"
+        return AgentDraftError(detail, exc.status_code)
+    raise exc
+
+
+def quote_appointment(db, ctx: TurnContext, fields: dict) -> dict[str, Any]:
+    from app.main import _staff_prepare_appointment_write
+
+    payload = _appointment_payload(ctx, fields)
+    try:
+        checked, _customer, _pet, _related = _staff_prepare_appointment_write(db, ctx.user, payload)
+    except Exception as exc:
+        converted = _calendar_error(exc)
+        if isinstance(exc, AgentDraftError):
+            raise
+        raise converted
+    parts = {
+        "customer_name": ctx.customer.name or "",
+        "pet_name": ctx.pet.name or "",
+        "store_label": _plain(fields.get("store_label"), 40) or _plain(fields.get("store"), 40),
+        "appointment_date": checked["appointment_date"],
+        "appointment_time": checked["appointment_time"],
+        "service_name": checked["service_name"],
+        "duration_minutes": checked["duration_minutes"],
+    }
+    return {"effect": _appointment_effect(parts), "lines": [], "creates_invoice": False}
+
+
 def quote_proposal(db, ctx: TurnContext, kind: str, fields: dict, items: list[dict], proposal: dict) -> dict[str, Any]:
     if kind == "grooming":
         return quote_grooming(db, items)
@@ -1610,6 +2101,8 @@ def quote_proposal(db, ctx: TurnContext, kind: str, fields: dict, items: list[di
         return quote_vaccine(db, fields)
     if kind == "deworming":
         return quote_deworming(db, fields)
+    if kind == "appointment":
+        return quote_appointment(db, ctx, fields)
     return {"effect": proposal.get("effect") or "", "lines": [], "creates_invoice": False}
 
 
@@ -1656,7 +2149,7 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
     kind = row.proposal_kind
     if kind in _CHART_KINDS and not can_chart(ctx.user):
         raise AgentDraftError("仅医生账号可以写入病历和处方草稿", 403)
-    if kind in {"visit_chart", "prescription", "anesthesia_order", "anesthesia_monitor", "grooming", "vaccine", "deworming"} and ctx.pet is None:
+    if kind in {"visit_chart", "prescription", "anesthesia_order", "anesthesia_monitor", "grooming", "vaccine", "deworming", "appointment"} and ctx.pet is None:
         raise AgentDraftError("请先点选一只宠物", 400)
     fields, items, requested_visit = _payload_parts(proposal, payload or {})
     quote = quote_proposal(db, ctx, kind, fields, items, proposal)
@@ -1681,6 +2174,14 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
         "result_id": result.get("result_id"), "kind": kind,
     })
     db.commit()
+    if kind == "appointment" and result.get("appointment_id"):
+        try:
+            from app.services.wechat_subscribe import notify_appointment_event
+            booked = db.get(Appointment, result["appointment_id"])
+            if booked is not None:
+                notify_appointment_event(db, booked, "confirmed")
+        except Exception:
+            logger.warning("[staff_agent] appointment notify failed", exc_info=True)
     result.update({
         "ok": True, "already": False, "wrote": True,
         "effect": quote["effect"], "lines": quote["lines"],
@@ -1953,6 +2454,32 @@ def _confirm_vaccine(db, ctx, proposal, fields, items, requested_visit) -> dict:
     }
 
 
+def _confirm_appointment(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    from app.main import _staff_create_appointment
+
+    payload = _appointment_payload(ctx, fields)
+    try:
+        row = _staff_create_appointment(db, ctx.user, payload, commit=False)
+    except AgentDraftError:
+        raise
+    except Exception as exc:
+        raise _calendar_error(exc)
+    proposal["fields"] = {
+        **(proposal.get("fields") or {}),
+        "service_name": row.service_name,
+        "category": row.category,
+        "appointment_date": row.appointment_date,
+        "appointment_time": row.appointment_time,
+        "duration_minutes": str(row.duration_minutes or ""),
+        "store": row.store,
+    }
+    return {
+        "message": f"预约已写入日历，编号 {row.id}。未开单，未收款，未扣库存。",
+        "result_id": row.id,
+        "appointment_id": row.id,
+    }
+
+
 def _confirm_deworming(db, ctx, proposal, fields, items, requested_visit) -> dict:
     from app.main import _staff_save_prevention_order
     if _nonnegative_float(fields.get("weight_kg") or 0) <= 0:
@@ -1974,6 +2501,7 @@ _CONFIRMERS = {
     "sales": _confirm_sales,
     "vaccine": _confirm_vaccine,
     "deworming": _confirm_deworming,
+    "appointment": _confirm_appointment,
 }
 
 
