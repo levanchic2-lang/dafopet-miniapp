@@ -3,6 +3,13 @@ const { runWithPrivacyGuard } = require("../../../utils/privacy");
 
 function pad2(value) { return String(value).padStart(2, "0"); }
 
+const COMPOSER_GAP_PX = 12;
+
+function nextFrame(fn) {
+  if (wx.nextTick) wx.nextTick(fn);
+  else setTimeout(fn, 30);
+}
+
 function fieldObject(specs, fields) {
   const form = {};
   (specs || []).forEach((spec) => {
@@ -45,7 +52,8 @@ Page({
     identity: {}, focus: null, notice: "", messages: [],
     locked: false, canChart: false, llmConfigured: true, speechConfigured: false,
     draftText: "", recording: false, startingRecording: false, elapsedLabel: "00:00",
-    customerId: 0, petId: 0, visitId: 0
+    customerId: 0, petId: 0, visitId: 0,
+    composerPad: 0, keyboardHeight: 0
   },
 
   onLoad(options) {
@@ -75,7 +83,7 @@ Page({
       if (this.recordStartTimer) clearTimeout(this.recordStartTimer);
       this.recordStartTimer = null;
       this.recordStartedAt = Date.now();
-      this.setData({ recording: true, startingRecording: false, elapsedLabel: "00:00", error: "" });
+      this.setData({ recording: true, startingRecording: false, elapsedLabel: "00:00", error: "" }, () => this.syncComposerInset("nudge"));
       this.recordTimer = setInterval(() => {
         const seconds = Math.floor((Date.now() - this.recordStartedAt) / 1000);
         this.setData({ elapsedLabel: `${pad2(Math.floor(seconds / 60))}:${pad2(seconds % 60)}` });
@@ -84,13 +92,13 @@ Page({
     this.recorder.onStop((res) => {
       if (this.recordTimer) clearInterval(this.recordTimer);
       this.recordTimer = null;
-      this.setData({ recording: false, startingRecording: false });
+      this.setData({ recording: false, startingRecording: false }, () => this.syncComposerInset("nudge"));
       if (res.tempFilePath) this.transcribe(res.tempFilePath);
       else this.setData({ error: "没有取得录音文件，请重新录音" });
     });
     this.recorder.onError((err) => {
       this.clearTimers();
-      this.setData({ recording: false, startingRecording: false, error: (err && err.errMsg) || "录音失败，请检查麦克风权限" });
+      this.setData({ recording: false, startingRecording: false, error: (err && err.errMsg) || "录音失败，请检查麦克风权限" }, () => this.syncComposerInset("nudge"));
     });
   },
 
@@ -111,27 +119,99 @@ Page({
     }
     try {
       const result = await staffGet("/api/staff-miniapp/agent" + (query.length ? "?" + query.join("&") : ""));
-      this.applyState(result);
+      this.applyState(result, silent ? "nudge" : false);
     } catch (err) {
       if (err && err.statusCode === 401) { wx.redirectTo({ url: "/pages/staff/login/login" }); return; }
       this.setData({ error: (err && (err.detail || err.errMsg)) || "对话加载失败" });
     } finally {
-      if (!silent) this.setData({ loading: false });
+      const reveal = silent ? "nudge" : "force";
+      if (!silent) this.setData({ loading: false }, () => this.syncComposerInset(reveal));
+      else this.syncComposerInset(reveal);
       wx.stopPullDownRefresh();
     }
   },
 
-  applyState(result) {
+  applyState(result, reveal) {
     const identity = result.identity || {};
+    const mode = reveal === false ? "" : (reveal || "force");
     this.setData({
       identity, focus: result.focus || null, notice: result.notice || "",
       messages: decorate(result.messages),
       locked: !!result.locked, canChart: !!result.can_chart,
       llmConfigured: result.llm_configured !== false,
       speechConfigured: !!result.speech_configured
+    }, () => {
+      if (!this.data.loading) this.syncComposerInset(mode);
     });
     const title = identity.pet_name ? `${identity.pet_name} · 对话` : (identity.customer_name ? `${identity.customer_name} · 对话` : "对话办理");
     wx.setNavigationBarTitle({ title });
+  },
+
+  syncComposerInset(reveal) {
+    nextFrame(() => {
+      if (this.data.loading) return;
+      wx.createSelectorQuery().in(this).select(".composer").boundingClientRect((rect) => {
+        const composerHeight = rect && rect.height ? rect.height : 0;
+        if (composerHeight < 72) return;
+        this._composerHeight = composerHeight;
+        const keyboardHeight = this.data.keyboardHeight || 0;
+        const pad = Math.ceil(composerHeight + keyboardHeight + COMPOSER_GAP_PX);
+        const after = () => { if (reveal) this.revealThreadEnd(reveal); };
+        if (pad !== this.data.composerPad) this.setData({ composerPad: pad }, after);
+        else after();
+      }).exec();
+    });
+  },
+
+  revealThreadEnd(mode) {
+    if (!mode) return;
+    nextFrame(() => {
+      const query = wx.createSelectorQuery().in(this);
+      query.select(".thread-end").boundingClientRect();
+      query.selectViewport().scrollOffset();
+      query.exec((res) => {
+        const rect = res && res[0];
+        const view = res && res[1];
+        if (!rect || !view || rect.bottom == null) return;
+        const info = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
+        const windowHeight = (info && info.windowHeight) || 0;
+        if (!windowHeight) return;
+        const keyboardHeight = this.data.keyboardHeight || 0;
+        const composerHeight = this._composerHeight || 0;
+        const limit = windowHeight - composerHeight - keyboardHeight - COMPOSER_GAP_PX;
+        const delta = rect.bottom - limit;
+        if (delta <= 1) return;
+        if (mode !== "force") {
+          const distanceFromBottom = view.scrollHeight - view.scrollTop - windowHeight;
+          if (distanceFromBottom > windowHeight * 0.75) return;
+        }
+        wx.pageScrollTo({
+          scrollTop: Math.max(0, Math.ceil(view.scrollTop + delta)),
+          duration: mode === "force" ? 180 : 0
+        });
+      });
+    });
+  },
+
+  onKeyboardHeight(e) {
+    const height = Math.max(0, Number((e && e.detail && e.detail.height) || 0));
+    if (height === (this.data.keyboardHeight || 0)) return;
+    this.setData({ keyboardHeight: height }, () => this.syncComposerInset("nudge"));
+  },
+
+  onComposerFocus(e) {
+    const height = Number(e && e.detail && e.detail.height);
+    if (!height) return;
+    this.onKeyboardHeight(e);
+  },
+
+  onComposerBlur() {
+    if (!this.data.keyboardHeight) return;
+    this.setData({ keyboardHeight: 0 }, () => this.syncComposerInset("nudge"));
+  },
+
+  onComposerLine() {
+    this.syncComposerInset("nudge");
   },
 
   async lockCandidate(e) {
