@@ -56,7 +56,6 @@ VISIT_FIELDS = VISIT_TEXT_FIELDS + ("follow_up_at", "vet_name", "visit_type", "v
 _CHART_KINDS = {"visit_chart", "prescription"}
 _DEFERRED = {
     "followup": "随访必须先选定模板，这一期请仍在随访页安排。",
-    "exam": "检查开单走统一开单，对话不调用那条接口。",
     "exam_report": "检查报告仍在电脑端上传，对话不接收。",
     "inpatient": "住院建档、换笼和出院请仍在住院页办理。",
     "payment": "对话不收款。",
@@ -108,13 +107,13 @@ STAFF_AGENT_SYSTEM = """你是宠物医院员工小程序里的对话助手。�
 2. 不要更换已经锁定的客户或宠物，不要新建客户。
 3. 员工只回复「确认」「是」「好」时，drafts 必须是空数组，reply 请对方去点页面上的核对按钮。
 4. 管控药、麻醉药、精神药品不要放进 prescription 或 sales。可以放进 anesthesia_order 的计划用药。不要生成实际给药、开瓶、结束监护。
-5. 不要生成检查报告、收款、退款、发药、作废、删除。
-6. 系统能办理的 kind 有：visit_chart、prescription、anesthesia_order、anesthesia_monitor、grooming、sales、vaccine、deworming、appointment。其它诉求只在 reply 里说明还不能办，不要编一种新 kind。
+5. 不要生成检查报告、收款、退款、发药、作废、删除。检查单可以生成，检查报告不要生成。
+6. 系统能办理的 kind 有：visit_chart、prescription、exam、anesthesia_order、anesthesia_monitor、grooming、sales、vaccine、deworming、appointment。其它诉求只在 reply 里说明还不能办，不要编一种新 kind。同一句话里有多件事时，每一件能办理的都要放进 drafts，不要因为另一件还不能办就整句只回复拒绝。
 7. 病历要分开填主诉、体格检查、诊断、治疗计划、备注。没说到的栏目留空字符串。员工明确说新建病历时，visit_chart 里 create_new 设为 true。
 8. reply 用简短中文，不要写客户电话、住址或证件号，不要使用 Markdown。
 9. 只输出一个 JSON 对象。
 10. 员工要预约、订时间段时输出 appointment。这是日历占时段，不是美容开单，不要改写成 grooming。service 用员工原话里的项目，不要改成库存商品名，也不要编项目。appointment_date 用北京时间 YYYY-MM-DD，今天见 payload 的 today_beijing。appointment_time 用 24 小时 HH:MM，下午6点写成 18:00。日期、时间或项目没说清就留空，不要编。员工明确还要开美容单时，可以另给一份 grooming，两张草稿分开。
-11. 美容单、商品、疫苗、驱虫的名称必须来自 catalog_names，对不上就不要输出该 kind。reply 说明没能生成草稿，请员工改说店内真实项目。不要说草稿已整理，也不要让员工到下方卡片里补项目。预约项目看 appointment_services，对不上不要改名。
+11. 美容单、商品、疫苗、驱虫、检查的名称必须来自 catalog_names，对不上就不要输出该 kind，也不要编项目或价格。reply 说明没能生成草稿，请员工改说店内真实项目。不要说草稿已整理，也不要让员工到下方卡片里补项目。预约项目看 appointment_services，对不上不要改名。检查只输出目录里能对上的名称；说了血常规又说「还是什么检查」时，items 里只放血常规，reply 里请对方补充没说清的那一项。疫苗没说具体名称时不要猜，reply 请对方从疫苗目录里选。
 
 JSON：
 {"reply":"","drafts":[]}
@@ -122,6 +121,7 @@ JSON：
 drafts 里每一项的形状：
 visit_chart：{"kind":"visit_chart","create_new":false,"chief_complaint":"","physical_exam":"","diagnosis":"","treatment_plan":"","notes":"","follow_up_note":"","follow_up_at":"","visit_type":"","vet_name":""}
 prescription：{"kind":"prescription","notes":"","items":[{"drug_name":"","route":"","dose_amount":0,"dose_unit":"","times_per_day":0,"duration_days":"","instructions":"","quantity_num":0,"quantity_unit":""}]}
+exam：{"kind":"exam","notes":"","items":[{"name":"","quantity":1}]}
 anesthesia_order：{"kind":"anesthesia_order","vet_name":"","asa_grade":"","notes":"","items":[{"drug_name":"","route":"","concentration":"","dose_amount":0,"dose_unit":"","total_qty":0,"total_unit":"","unit_price":0,"note":""}]}
 anesthesia_monitor：{"kind":"anesthesia_monitor","procedure":"","anesthetist":"","surgeon":"","asa_grade":"","agent":"","weight_kg":0}
 grooming：{"kind":"grooming","groomer_name":"","assistant_name":"","notes":"","skin_condition":"","behavior_note":"","items":[{"name":"","quantity":1,"unit_price":0}]}
@@ -338,6 +338,19 @@ def vet_names(db: Session, store: str) -> list[str]:
     )
 
 
+_EXAM_CATEGORIES = {"lab", "imaging", "microscopy"}
+
+
+def is_exam_catalog_item(item: InventoryItem) -> bool:
+    """跟统一开单一样：归属是检查，或化验/影像/镜检且开单时再选。"""
+    order_type = (item.order_type or "manual").strip() or "manual"
+    if order_type == "exam":
+        return True
+    if order_type == "manual" and (item.category or "") in _EXAM_CATEGORIES:
+        return True
+    return False
+
+
 def load_catalog(db: Session, store: str) -> dict[str, Any]:
     grooming = _active_items(db, store, InventoryItem.category == "grooming")
     goods = _active_items(db, store, InventoryItem.category.in_(["product", "consumable"]))
@@ -352,9 +365,23 @@ def load_catalog(db: Session, store: str) -> dict[str, Any]:
             InventoryItem.order_type == "anesthesia",
         ),
     )
+    exam_rows = _active_items(
+        db, store,
+        or_(
+            InventoryItem.order_type == "exam",
+            InventoryItem.category.in_(tuple(_EXAM_CATEGORIES)),
+        ),
+    )
+    exams = [row for row in exam_rows if is_exam_catalog_item(row) and not row.is_controlled]
+    medications = _active_items(
+        db, store,
+        InventoryItem.category == "medication",
+        InventoryItem.is_controlled == False,  # noqa: E712
+    )
     return {
         "grooming": grooming, "goods": goods, "vaccines": vaccines,
-        "deworm": deworm, "anesthesia": anesthesia,
+        "deworm": deworm, "anesthesia": anesthesia, "exams": exams,
+        "medications": medications,
         "groomers": grooming_names(db, store), "vets": vet_names(db, store),
     }
 
@@ -856,14 +883,421 @@ def _pick_vet(ctx: TurnContext, raw_name: str, warnings: list[str]) -> str:
     return ""
 
 
+def _catalog_names(rows: list[InventoryItem], limit: int = 8) -> str:
+    names = []
+    for row in rows:
+        name = (row.name or "").strip()
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return "当前门店目录里没有可选项目"
+    shown = "、".join(names[:limit])
+    if len(names) > limit:
+        shown += "等"
+    return shown
+
+
+def _ask_catalog(label: str, rows: list[InventoryItem], lead: str) -> str:
+    return f"{lead}当前门店{label}有：{_catalog_names(rows)}。价格以目录为准，不会编造。"
+
+
+def _unmatched_catalog(label: str, spoken: str, near: list[InventoryItem]) -> str:
+    names = _catalog_names(near, 6)
+    if near:
+        return f"「{spoken}」不在当前门店{label}目录里，没有放进草稿。接近的有：{names}。请改说目录中的名称。"
+    return f"「{spoken}」不在当前门店{label}目录里，没有放进草稿。请改说目录中的名称。"
+
+
+def _ambiguous_catalog(label: str, rows: list[InventoryItem]) -> str:
+    return f"有多项{label}对得上，没有放进草稿。请改说完整名称：{_catalog_names(rows, 6)}。"
+
+
+def _resolve_spoken(spoken: str, rows: list[InventoryItem]) -> tuple[InventoryItem | None, list[InventoryItem]]:
+    text = (spoken or "").strip()
+    if len(text) < 2:
+        return None, []
+    folded = text.casefold()
+    exact: list[InventoryItem] = []
+    partial: list[InventoryItem] = []
+    for row in rows:
+        labels = [(label or "").strip() for label in _controlled_labels(row)]
+        if any(folded == label.casefold() for label in labels if label):
+            exact.append(row)
+        elif any(
+            folded in label.casefold() or label.casefold() in folded
+            for label in labels if len(label) >= 2
+        ):
+            partial.append(row)
+    exact = _unique_rows(exact)
+    partial = _unique_rows(partial)
+    if len(exact) == 1:
+        return exact[0], []
+    if len(exact) > 1:
+        return None, exact
+    if len(partial) == 1:
+        return partial[0], []
+    if len(partial) > 1:
+        return None, partial
+    close = []
+    for row in rows:
+        name = (row.name or "").casefold()
+        shared = 0
+        for left, right in zip(folded, name):
+            if left != right:
+                break
+            shared += 1
+        if shared >= 2:
+            close.append(row)
+    return None, _unique_rows(close)[:6]
+
+
+def _unique_rows(rows: list[InventoryItem]) -> list[InventoryItem]:
+    seen = set()
+    kept = []
+    for row in rows:
+        if row.id in seen:
+            continue
+        seen.add(row.id)
+        kept.append(row)
+    return kept
+
+
+def _mentioned_rows(text: str, rows: list[InventoryItem]) -> tuple[list[InventoryItem], list[list[InventoryItem]]]:
+    """按目录名称和别名在原话里找不重叠的项目。同一次出现对上多项则视为没说清。"""
+    folded = (text or "").casefold()
+    spans = []
+    for row in rows:
+        for label in _controlled_labels(row):
+            needle = label.casefold()
+            if len(needle) < 2:
+                continue
+            start = 0
+            while True:
+                index = folded.find(needle, start)
+                if index < 0:
+                    break
+                spans.append((index, index + len(needle), row))
+                start = index + len(needle)
+    spans.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2].id))
+    chosen: list[InventoryItem] = []
+    occupied: list[tuple[int, int]] = []
+    ambiguous: list[list[InventoryItem]] = []
+    for start, end, row in spans:
+        if any(not (end <= left or start >= right) for left, right in occupied):
+            continue
+        tied = _unique_rows([item[2] for item in spans if item[0] == start and item[1] == end])
+        occupied.append((start, end))
+        if len(tied) > 1:
+            ambiguous.append(tied)
+            continue
+        if any(existing.id == row.id for existing in chosen):
+            continue
+        chosen.append(row)
+    return chosen, ambiguous
+
+
+_EXAM_CUE = re.compile(
+    r"检查单|(?:开|做|加|补).{0,6}检查|化验|血常规|生化|B超|彩超|超声|X光|X线|拍片|显微镜|粪检|尿检|血检"
+)
+_VAGUE_EXAM = re.compile(r"还是什么|还是啥|什么的检查|其他检查|别的检查|哪个检查|什么检查|之类")
+_VACCINE_CUE = re.compile(r"疫苗|接种|打苗|狂犬")
+_VAGUE_VACCINE = re.compile(r"还是什么疫苗|什么疫苗|哪个疫苗|另一个疫苗|再打一个|还要打一个|还要打疫苗|其他疫苗|别的疫苗|一个疫苗")
+_DEWORM_CUE = re.compile(r"驱虫")
+_GROOM_EXTRA_CUE = re.compile(r"美容单|开美容|做美容")
+_SALES_EXTRA_CUE = re.compile(r"商品单|卖(?:一|两|几|\d)")
+_CHART_CUE = re.compile(r"主诉|诊断|医嘱|治疗计划|体格检查|写病历|新建病历|新开一份")
+_RX_CUE = re.compile(r"处方|开药|开个药|开一剂药")
+_CHART_PATTERNS = (
+    ("chief_complaint", re.compile(r"主诉[:：是为]?([^，。；;\n]{1,80})")),
+    ("diagnosis", re.compile(r"诊断[:：是为]?([^，。；;\n]{1,80})")),
+    ("treatment_plan", re.compile(r"(?:治疗计划|医嘱)[:：是为]?([^，。；;\n]{1,80})")),
+    ("physical_exam", re.compile(r"体格检查[:：是为]?([^，。；;\n]{1,80})")),
+    ("notes", re.compile(r"备注[:：是为]?([^，。；;\n]{1,80})")),
+)
+_DEFERRED_CUES = {
+    "followup": re.compile(r"随访|安排回访|做回访"),
+    "exam_report": re.compile(r"检查报告|上传报告|报告上传|出报告|传报告|上传.{0,8}报告|报告.{0,8}上传"),
+    "inpatient": re.compile(r"住院|换笼|出院"),
+    "payment": re.compile(r"收款|付钱|把钱收|顺便收费"),
+    "refund": re.compile(r"退款|退费"),
+    "void": re.compile(r"作废"),
+    "dispense": re.compile(r"发药"),
+    "anesthesia_medication": re.compile(r"实际给药|开瓶"),
+    "materials": re.compile(r"病例照片|上传照片|上传视频"),
+}
+_EXAM_REFUSAL = re.compile(
+    r"(?:检查|血常规|生化|化验).{0,24}(?:不能|开不了|还不能|无法|暂不|走统一开单|请走统一开单|仍走统一开单)"
+    r"|检查开单走统一开单|对话不调用那条接口|不能开检查|开不了检查|还不能开检查"
+)
+_SMALL_NUM = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _small_number(token: str) -> int | None:
+    text = (token or "").strip()
+    if text.isdigit():
+        value = int(text)
+        return value if value > 0 else None
+    if text in _SMALL_NUM and _SMALL_NUM[text] > 0:
+        return _SMALL_NUM[text]
+    return None
+
+
+def _sell_price(item: InventoryItem, store: str) -> float:
+    from app.services.pricing import effective_sell_price
+    return _nonnegative_float(effective_sell_price(item, store))
+
+
+def _vaccine_leftover(text: str, matched_name: str, rows: list[InventoryItem]) -> bool:
+    if not _VAGUE_VACCINE.search(text or ""):
+        return False
+    scratch = text or ""
+    if matched_name:
+        scratch = scratch.replace(matched_name, " ", 1)
+    mentioned, _tied = _mentioned_rows(scratch, rows)
+    return not mentioned
+
+
+def _chart_fields_from_text(text: str) -> dict[str, str]:
+    found = {}
+    for key, pattern in _CHART_PATTERNS:
+        match = pattern.search(text or "")
+        if not match:
+            continue
+        value = _plain(match.group(1), 500)
+        if value:
+            found[key] = value
+    return found
+
+
+_PREFIX_STOP = {"口服", "皮下", "肌注", "肌肉", "静脉", "外用", "一次", "每天", "一天", "每次", "每日"}
+
+
+def _prefix_mentions(text: str, rows: list[InventoryItem]) -> list[InventoryItem]:
+    """目录全名不在原话里时，用至少 3 个字的名称前缀对上，例如「阿莫西林」对「阿莫西林片」。"""
+    folded = (text or "").casefold()
+    hits = []
+    for row in rows:
+        matched = False
+        for label in _controlled_labels(row):
+            needle = label.casefold()
+            if len(needle) >= 2 and needle in folded:
+                matched = True
+                break
+            for size in range(len(needle), 2, -1):
+                piece = needle[:size]
+                if piece in _PREFIX_STOP:
+                    continue
+                if piece in folded:
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            hits.append(row)
+    return _unique_rows(hits)
+
+
+def _recover_prescription(text: str, meds: list[InventoryItem], db: Session) -> tuple[dict | None, str]:
+    if not _RX_CUE.search(text or ""):
+        return None, ""
+    hits, tied = _mentioned_rows(text or "", meds)
+    if not hits and not tied:
+        hits = _prefix_mentions(text or "", meds)
+    if tied and not hits:
+        names = []
+        for group in tied:
+            names.extend(group)
+        return None, _ambiguous_catalog("药品", names)
+    if len(hits) > 1:
+        return None, _ambiguous_catalog("药品", hits)
+    if not hits:
+        if controlled_drug_match(db, text or ""):
+            return None, "这句话里的药按管控药处理，对话不开处方草稿。请回系统手开。"
+        return None, "处方没有生成草稿。请说明药名、途径、单次剂量、每天几次、天数和数量。没有编造用法。"
+    route = ""
+    for label in ("口服", "皮下", "肌注", "肌肉", "静脉", "外用"):
+        if label in (text or ""):
+            route = "肌注" if label == "肌肉" else label
+            break
+    dose_match = re.search(r"(?:一次|每次)([0-9]+|[一二两三四五六七八九十]+)(片|粒|支|ml|mL|毫克|mg)", text or "")
+    times_match = re.search(r"(?:一天|每日|每天)([0-9]+|[一二两三四五六七八九十]+)次", text or "")
+    duration_text = re.sub(
+        r"(?:一天|每日|每天)(?:[0-9]+|[一二两三四五六七八九十]+)次",
+        " ",
+        text or "",
+    )
+    # 「呕吐一天」里的天数不是疗程。优先「三天共六片」「连用三天」这种用法。
+    days_match = re.search(
+        r"([0-9]+|[一二两三四五六七八九十]+)天(?=共)",
+        duration_text,
+    ) or re.search(
+        r"(?:连用|服用|吃|用)([0-9]+|[一二两三四五六七八九十]+)天",
+        duration_text,
+    )
+    qty_match = re.search(r"共([0-9]+|[一二两三四五六七八九十]+)(片|粒|支|ml|mL|毫克|mg)", text or "")
+    if not hits or not (route and dose_match and times_match and days_match and qty_match):
+        return None, (
+            f"「{hits[0].name}」的处方还缺途径、单次剂量、每天几次、天数或数量，"
+            "没有编造用法，也没有生成处方草稿。"
+        )
+    dose = _small_number(dose_match.group(1))
+    times = _small_number(times_match.group(1))
+    days = _small_number(days_match.group(1))
+    qty = _small_number(qty_match.group(1))
+    if not dose or not times or not days or not qty:
+        return None, "处方里的数量没听清，没有编造用法，也没有生成处方草稿。"
+    if len(hits) > 1:
+        return None, _ambiguous_catalog("药品", hits)
+    item = hits[0]
+    return {
+        "kind": "prescription",
+        "items": [{
+            "drug_name": item.name,
+            "route": route,
+            "dose_amount": dose,
+            "dose_unit": dose_match.group(2),
+            "times_per_day": times,
+            "duration_days": str(days),
+            "instructions": "",
+            "quantity_num": qty,
+            "quantity_unit": qty_match.group(2),
+        }],
+    }, ""
+
+
+def _exam_visit_plan(ctx: TurnContext) -> tuple[list[dict], int | None, str]:
+    """检查单跟统一开单一样必须挂未结束病历，这里不新建病历。"""
+    if not ctx.opens:
+        return [], None, ""
+    if len(ctx.opens) == 1:
+        visit = ctx.opens[0]
+        return [], visit.id, f"挂到未结束病历 #{visit.id}"
+    selected = None
+    if ctx.session.visit_id and any(row.id == ctx.session.visit_id for row in ctx.opens):
+        selected = ctx.session.visit_id
+    hint = "该宠物有多份未结束病历，请先点选一份。未点选不会写入，也不会新建病历"
+    if selected:
+        hint = f"已从病历进入，预选病历 #{selected}。也可以改点另一份未结束病历。未点选不会写入"
+    return [_visit_choice(row) for row in ctx.opens], selected, hint
+
+
+def _raw_exam_rows(raw_items: Any) -> list[dict]:
+    rows = []
+    for row in (raw_items or [])[:12]:
+        if isinstance(row, str):
+            rows.append({"name": row, "quantity": 1})
+        elif isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def prepare_exam(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
+    if ctx.pet is None:
+        return None, ["开检查单前请先点选一只宠物。"]
+    warnings: list[str] = []
+    exams = ctx.catalog.get("exams") or []
+    if not exams:
+        return None, ["当前门店没有可开的检查项目，没有生成检查草稿，也没有编造项目。"]
+    wanted: list[tuple[InventoryItem, float]] = []
+    seen = set()
+
+    def add_item(item: InventoryItem, qty: float) -> None:
+        if item.id in seen:
+            return
+        seen.add(item.id)
+        wanted.append((item, qty))
+
+    for row in _raw_exam_rows(raw.get("items")):
+        spoken = _plain(row.get("name") or row.get("drug_name"), 120)
+        if not spoken:
+            continue
+        matched, near = _resolve_spoken(spoken, exams)
+        if matched is None:
+            warnings.append(_unmatched_catalog("检查", spoken, near or exams))
+            continue
+        if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
+            warnings.append(f"「{matched.name}」按管控药处理，没有放进检查草稿。")
+            continue
+        qty = row.get("quantity") or row.get("qty") or 1
+        try:
+            amount = _positive_float(qty or 1, f"「{matched.name}」的数量", 10000)
+        except AgentDraftError as exc:
+            warnings.append(exc.message)
+            continue
+        add_item(matched, amount)
+    mentioned, tied = _mentioned_rows(ctx.doctor_text or "", exams)
+    for group in tied:
+        warnings.append(_ambiguous_catalog("检查", group))
+    for item in mentioned:
+        if item.is_controlled or controlled_drug_match(ctx.db, item.name):
+            warnings.append(f"「{item.name}」按管控药处理，没有放进检查草稿。")
+            continue
+        add_item(item, 1)
+    vague = bool(_VAGUE_EXAM.search(ctx.doctor_text or ""))
+    if not wanted:
+        lead = "还没确定要开哪几项检查，没有编造项目。" if vague or _EXAM_CUE.search(ctx.doctor_text or "") else "没有在检查目录里对上项目，没有编造项目。"
+        warnings.append(_ask_catalog("检查", exams, lead))
+    elif vague:
+        warnings.append(_ask_catalog(
+            "检查", exams,
+            "还有没说清的检查没有放进这张草稿。请直接再说目录里的名称。",
+        ))
+    if not ctx.opens:
+        heard = "、".join(item.name for item, _qty in wanted)
+        prefix = f"已经听清要开{heard}。" if heard else ""
+        return None, warnings + [
+            prefix + "检查单和统一开单一样，必须挂在未结束病历上。这只宠物没有未结束病历，"
+            "请先新建病历后再开检查。这次没有生成检查草稿，也没有新建病历。",
+        ]
+    if not wanted:
+        return None, warnings
+    choices, selected, visit_phrase = _exam_visit_plan(ctx)
+    items = []
+    for item, qty in wanted:
+        price = _sell_price(item, ctx.store)
+        items.append(_catalog_line(item, qty, price))
+    effect = (
+        f"确认后按统一开单写入一张检查单，{visit_phrase}。"
+        "项目和价格来自当前门店目录。出库、未收款收费单与统一开单相同。"
+        "不自动收款，不发药，不上传检查报告，不作废，也不新建病历。"
+    )
+    proposal = _base_proposal("exam", "检查单", effect, "确认开检查单")
+    proposal["fields"] = {
+        "order_date": beijing_today().isoformat(),
+        "notes": _plain(raw.get("notes"), 2000),
+    }
+    proposal["field_specs"] = [_spec("order_date", "开单日期"), _spec("notes", "备注")]
+    proposal["items"] = items
+    proposal["item_specs"] = [
+        _spec("name", "项目", True), _spec("quantity", "数量"), _spec("unit_price", "单价"),
+        _spec("unit", "单位", True), _spec("stock_note", "库存", True),
+    ]
+    proposal["choices"] = choices
+    proposal["visit_id"] = selected
+    proposal["create_new"] = False
+    _apply_quote(proposal, quote_exam(ctx.db, ctx, items, selected, visit_phrase))
+    return proposal, warnings
+
+
 def prepare_vaccine(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
     if ctx.pet is None:
         return None, ["开疫苗前请先点选一只宠物。"]
     warnings: list[str] = []
     name = _plain(raw.get("name") or raw.get("vaccine_name"), 120)
-    matched = _match_named(name, ctx.catalog["vaccines"]) if name else None
+    matched, near = _resolve_spoken(name, ctx.catalog["vaccines"]) if name else (None, [])
+    if matched is None and not name:
+        mentioned, _tied = _mentioned_rows(ctx.doctor_text or "", ctx.catalog["vaccines"])
+        if len(mentioned) == 1:
+            matched = mentioned[0]
+        elif len(mentioned) > 1:
+            return None, warnings + [_ambiguous_catalog("疫苗", mentioned)]
     if matched is None:
-        return None, warnings + (["没有唯一匹配到当前门店的疫苗，未生成草稿。"] if name else [])
+        if name:
+            return None, warnings + [_unmatched_catalog("疫苗", name, near or ctx.catalog["vaccines"])]
+        return None, warnings + [_ask_catalog("疫苗", ctx.catalog["vaccines"], "打疫苗需要指定当前门店目录里的名称，没有编造疫苗。")]
     if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
         return None, [f"「{matched.name}」按管控药处理，对话不开疫苗。"]
     spoken_type = _plain(raw.get("vaccine_type"), 40)
@@ -895,6 +1329,11 @@ def prepare_vaccine(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]
         _spec("stock_note", "库存", True), _spec("notes", "备注"),
     ]
     _apply_quote(proposal, quote_vaccine(ctx.db, proposal["fields"]))
+    if _vaccine_leftover(ctx.doctor_text or "", matched.name or "", ctx.catalog["vaccines"]):
+        warnings.append(_ask_catalog(
+            "疫苗", ctx.catalog["vaccines"],
+            "还有没说清的疫苗没有另开。请再说一个目录里的名称，没有编造疫苗。",
+        ))
     return proposal, warnings
 
 
@@ -903,9 +1342,19 @@ def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[st
         return None, ["开驱虫前请先点选一只宠物。"]
     warnings: list[str] = []
     name = _plain(raw.get("name") or raw.get("product_name"), 120)
-    matched = _match_named(name, ctx.catalog["deworm"]) if name else None
+    matched, near = _resolve_spoken(name, ctx.catalog["deworm"]) if name else (None, [])
+    if matched is None and not name:
+        mentioned, tied = _mentioned_rows(ctx.doctor_text or "", ctx.catalog["deworm"])
+        if tied and not mentioned:
+            return None, warnings + [_ambiguous_catalog("驱虫", tied[0])]
+        if len(mentioned) == 1:
+            matched = mentioned[0]
+        elif len(mentioned) > 1:
+            return None, warnings + [_ambiguous_catalog("驱虫", mentioned)]
     if matched is None:
-        return None, warnings + (["没有唯一匹配到当前门店的驱虫药，未生成草稿。"] if name else [])
+        if name:
+            return None, warnings + [_unmatched_catalog("驱虫", name, near or ctx.catalog["deworm"])]
+        return None, warnings + [_ask_catalog("驱虫", ctx.catalog["deworm"], "驱虫需要指定当前门店目录里的名称，没有编造驱虫药。")]
     if matched.is_controlled or controlled_drug_match(ctx.db, matched.name):
         return None, [f"「{matched.name}」按管控药处理，对话不开驱虫。"]
     spoken_type = _plain(raw.get("deworm_type"), 40)
@@ -1341,6 +1790,7 @@ def prepare_appointment(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[
 PREPARERS = {
     "visit_chart": prepare_visit_chart,
     "prescription": prepare_prescription,
+    "exam": prepare_exam,
     "anesthesia_order": prepare_anesthesia_order,
     "anesthesia_monitor": prepare_anesthesia_monitor,
     "grooming": prepare_grooming,
@@ -1440,6 +1890,7 @@ def settle_turn_reply(
 
     if proposals:
         reply = _plain(raw_reply, 2000)
+        reply = _drop_matching_sentences(reply, _EXAM_REFUSAL)
         reply = _drop_calendar_deferral(reply) if has_appointment else _drop_appointment_claims(reply)
         if booking and not has_appointment:
             reply = _drop_calendar_deferral(reply)
@@ -1461,6 +1912,7 @@ def settle_turn_reply(
     if booking or grooming_unmatched or claimed:
         lines.append(_NO_CARD)
     honest = "" if claimed else _plain(raw_reply, 2000)
+    honest = _drop_matching_sentences(honest, _EXAM_REFUSAL)
     if booking or claimed:
         honest = _drop_appointment_claims(honest)
     if booking:
@@ -1490,6 +1942,79 @@ def _normalize_drafts(data: dict) -> list[dict]:
     return cleaned[:6]
 
 
+def _kind_present(drafts: list[dict], kind: str) -> bool:
+    return any(str(row.get("kind") or "").strip() == kind for row in drafts if isinstance(row, dict))
+
+
+def supplement_omitted(ctx: TurnContext, drafts: list[dict]) -> tuple[list[dict], list[str]]:
+    """模型漏掉的在办事项仍要出草稿或追问。延期事项只追加说明，不盖住别的草稿。"""
+    text = ctx.doctor_text or ""
+    extra: list[dict] = []
+    notes: list[str] = []
+    exams = ctx.catalog.get("exams") or []
+    vaccines = ctx.catalog.get("vaccines") or []
+    deworm = ctx.catalog.get("deworm") or []
+    grooming = ctx.catalog.get("grooming") or []
+    goods = ctx.catalog.get("goods") or []
+
+    exam_hits, _exam_tied = _mentioned_rows(text, exams)
+    if not _kind_present(drafts, "exam") and (_EXAM_CUE.search(text) or exam_hits):
+        extra.append({"kind": "exam", "items": [{"name": row.name, "quantity": 1} for row in exam_hits]})
+
+    vaccine_hits, _vaccine_tied = _mentioned_rows(text, vaccines)
+    if not _kind_present(drafts, "vaccine") and (_VACCINE_CUE.search(text) or vaccine_hits):
+        if len(vaccine_hits) == 1:
+            extra.append({"kind": "vaccine", "name": vaccine_hits[0].name})
+        elif len(vaccine_hits) > 1:
+            notes.append(_ambiguous_catalog("疫苗", vaccine_hits))
+        else:
+            extra.append({"kind": "vaccine", "name": ""})
+
+    deworm_hits, _deworm_tied = _mentioned_rows(text, deworm)
+    if not _kind_present(drafts, "deworming") and (_DEWORM_CUE.search(text) or deworm_hits):
+        if len(deworm_hits) == 1:
+            extra.append({"kind": "deworming", "name": deworm_hits[0].name})
+        elif len(deworm_hits) > 1:
+            notes.append(_ambiguous_catalog("驱虫", deworm_hits))
+        elif _DEWORM_CUE.search(text):
+            extra.append({"kind": "deworming", "name": ""})
+
+    grooming_hits, _groom_tied = _mentioned_rows(text, grooming)
+    if not _kind_present(drafts, "grooming") and (_GROOM_EXTRA_CUE.search(text) or grooming_hits):
+        extra.append({
+            "kind": "grooming",
+            "items": [{"name": row.name, "quantity": 1} for row in grooming_hits],
+        })
+
+    goods_hits, _goods_tied = _mentioned_rows(text, goods)
+    if not _kind_present(drafts, "sales") and (_SALES_EXTRA_CUE.search(text) or goods_hits):
+        if goods_hits:
+            extra.append({"kind": "sales", "items": [{"name": row.name, "quantity": 1} for row in goods_hits]})
+        elif _SALES_EXTRA_CUE.search(text):
+            notes.append(_ask_catalog("商品", goods, "商品没有说清名称，没有生成商品草稿。"))
+
+    if not _kind_present(drafts, "prescription") and _RX_CUE.search(text):
+        draft, warning = _recover_prescription(text, ctx.catalog.get("medications") or [], ctx.db)
+        if draft:
+            extra.append(draft)
+        elif warning:
+            notes.append(warning)
+
+    if not _kind_present(drafts, "visit_chart") and _CHART_CUE.search(text):
+        fields = _chart_fields_from_text(text)
+        if fields:
+            extra.append({"kind": "visit_chart", **fields})
+        elif re.search(r"写病历|新建病历|新开一份", text):
+            notes.append("病历没有听清主诉、体格检查、诊断或治疗计划，没有生成病历草稿，也没有编造内容。")
+
+    for kind, pattern in _DEFERRED_CUES.items():
+        if kind not in _DEFERRED:
+            continue
+        if pattern.search(text):
+            notes.append(_DEFERRED[kind])
+    return extra, notes
+
+
 async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMessage]) -> dict[str, Any]:
     from app.services.report_llm import generate_json_object, report_llm_configured, report_text_client_model
 
@@ -1514,6 +2039,7 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
             "goods": _names_for_prompt(ctx.catalog["goods"]),
             "vaccines": _names_for_prompt(ctx.catalog["vaccines"]),
             "deworming": _names_for_prompt(ctx.catalog["deworm"]),
+            "exams": _names_for_prompt(ctx.catalog.get("exams") or []),
             "anesthesia": _names_for_prompt(ctx.catalog["anesthesia"]),
             "groomers": ctx.catalog["groomers"][:20],
             "vets": ctx.catalog["vets"][:20],
@@ -1535,8 +2061,19 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
     if data is None:
         raise AgentDraftError(f"{error or '模型没有生成可用草稿'}。没有任何单据被写入。", 502)
     drafts = _normalize_drafts(data)
+    extra_drafts, extra_warnings = supplement_omitted(ctx, drafts)
+    # 模型漏掉的在办事项排在前面，避免整句被「还不能办」占满后把能开的卡挤掉。
+    combined = []
+    seen_kinds = set()
+    for row in extra_drafts + drafts:
+        kind = str(row.get("kind") or "").strip()
+        if not kind or kind in seen_kinds:
+            continue
+        seen_kinds.add(kind)
+        combined.append(row)
+    drafts = combined[:6]
     proposals = []
-    warnings: list[str] = []
+    warnings: list[str] = list(extra_warnings)
     grooming_dropped = False
     saw_appointment = False
     for raw in drafts:
@@ -1934,7 +2471,7 @@ def build_state(db, session, user, *, llm_configured: bool, speech_configured: b
         "notice": notice,
         "focus": focus,
         "identity": identity,
-        "hint": "锁定客户后直接说要办的事。认成哪一种单据，就给出对应草稿，点确认才写入。",
+        "hint": "锁定客户后直接说要办的事。病历、处方、检查、麻醉、美容、商品、疫苗、驱虫、预约会各自给出草稿，点确认才写入。同一句话里能办的都会分开列出。",
         "messages": [public_message(row) for row in visible],
     }
 
@@ -2184,7 +2721,72 @@ def quote_appointment(db, ctx: TurnContext, fields: dict) -> dict[str, Any]:
     return {"effect": _appointment_effect(parts), "lines": [], "creates_invoice": False}
 
 
-def quote_proposal(db, ctx: TurnContext, kind: str, fields: dict, items: list[dict], proposal: dict) -> dict[str, Any]:
+def _exam_visit_phrase(ctx: TurnContext, requested_visit: int, fallback: str = "") -> str:
+    chosen = int(requested_visit or 0)
+    if chosen:
+        match = next((row for row in ctx.opens if row.id == chosen), None)
+        if match is not None:
+            return f"挂到未结束病历 #{match.id}"
+    if len(ctx.opens) == 1:
+        return f"挂到未结束病历 #{ctx.opens[0].id}"
+    if not ctx.opens:
+        return "没有可挂的未结束病历"
+    if fallback:
+        return fallback
+    return "请先点选未结束病历。未点选不会写入，也不会新建病历"
+
+
+def quote_exam(db: Session, ctx: TurnContext, items: list[dict], requested_visit: int = 0, fallback: str = "") -> dict[str, Any]:
+    if not items:
+        raise AgentDraftError("请至少保留一项检查")
+    built = []
+    originals = []
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None or not item.is_active or not is_exam_catalog_item(item):
+            raise AgentDraftError("有检查项目已经不存在、已停用或不属于检查目录")
+        if ctx.store and (item.store or "") not in ("", ctx.store):
+            raise AgentDraftError("有检查项目不属于当前门店")
+        if item.is_controlled or controlled_drug_match(db, item.name):
+            raise AgentDraftError(f"「{item.name}」按管控药处理，对话不开检查单")
+        qty = _positive_float(row.get("quantity") or 1, f"「{item.name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        built.append({
+            "item_id": item.id, "name": item.name or "", "qty": qty,
+            "unit": item.unit or "", "unit_price": price,
+            "subtotal": round(qty * price, 2), "notes": "",
+        })
+        originals.append((item, qty, price))
+    from app.main import _apply_internal_pricing, _apply_single_use_pack_billing
+    _apply_single_use_pack_billing(db, built)
+    _apply_internal_pricing(db, built, ctx.customer.id if ctx.customer else 0)
+    lines = []
+    total = 0.0
+    for (item, qty, price), priced in zip(originals, built):
+        note, billed = _outbound_note(item, qty)
+        subtotal = round(float(priced.get("subtotal") or 0), 2)
+        total += subtotal
+        lines.append({
+            "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+            "stock_note": note, "unit_price": price, "subtotal": subtotal,
+        })
+    creates = round(total, 2) > 0
+    phrase = _exam_visit_phrase(ctx, requested_visit, fallback)
+    money = "将同步到该病历的未收款收费单。" if creates else "按当前金额，这些检查不会进入收费单。"
+    effect = (
+        f"确认后按统一开单写入一张检查单，{phrase}。"
+        f"项目：{'、'.join(line['name'] for line in lines)}。"
+        + _join_lines(lines) + "。"
+        + money
+        + "不自动收款，不发药，不上传检查报告，不作废，也不新建病历。"
+    )
+    return {"effect": effect, "lines": lines, "creates_invoice": creates}
+
+
+def quote_proposal(
+    db, ctx: TurnContext, kind: str, fields: dict, items: list[dict], proposal: dict,
+    requested_visit: int = 0,
+) -> dict[str, Any]:
     if kind == "grooming":
         return quote_grooming(db, items)
     if kind == "sales":
@@ -2195,6 +2797,9 @@ def quote_proposal(db, ctx: TurnContext, kind: str, fields: dict, items: list[di
         return quote_deworming(db, fields)
     if kind == "appointment":
         return quote_appointment(db, ctx, fields)
+    if kind == "exam":
+        stored_visit = int(proposal.get("visit_id") or 0)
+        return quote_exam(db, ctx, items, requested_visit or stored_visit)
     return {"effect": proposal.get("effect") or "", "lines": [], "creates_invoice": False}
 
 
@@ -2223,8 +2828,8 @@ def preview_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
     row, proposal = _message_for_confirm(db, ctx.session, message_id)
     if row.proposal_status == "confirmed":
         raise AgentDraftError("这份草稿已经写入", 400)
-    fields, items, _requested = _payload_parts(proposal, payload or {})
-    quote = quote_proposal(db, ctx, row.proposal_kind, fields, items, proposal)
+    fields, items, requested_visit = _payload_parts(proposal, payload or {})
+    quote = quote_proposal(db, ctx, row.proposal_kind, fields, items, proposal, requested_visit)
     return {
         "ok": True, "wrote": False, "effect": quote["effect"], "lines": quote["lines"],
         "creates_invoice": quote["creates_invoice"],
@@ -2241,10 +2846,10 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
     kind = row.proposal_kind
     if kind in _CHART_KINDS and not can_chart(ctx.user):
         raise AgentDraftError("仅医生账号可以写入病历和处方草稿", 403)
-    if kind in {"visit_chart", "prescription", "anesthesia_order", "anesthesia_monitor", "grooming", "vaccine", "deworming", "appointment"} and ctx.pet is None:
+    if kind in {"visit_chart", "prescription", "exam", "anesthesia_order", "anesthesia_monitor", "grooming", "vaccine", "deworming", "appointment"} and ctx.pet is None:
         raise AgentDraftError("请先点选一只宠物", 400)
     fields, items, requested_visit = _payload_parts(proposal, payload or {})
-    quote = quote_proposal(db, ctx, kind, fields, items, proposal)
+    quote = quote_proposal(db, ctx, kind, fields, items, proposal, requested_visit)
     _apply_quote({"items": items, "fields": fields, "effect": proposal.get("effect")}, quote)
     proposal["effect"] = quote["effect"]
     if items and quote["lines"] and len(items) == len(quote["lines"]):
@@ -2594,9 +3199,69 @@ def _confirm_deworming(db, ctx, proposal, fields, items, requested_visit) -> dic
     }
 
 
+def _confirm_exam(db, ctx, proposal, fields, items, requested_visit) -> dict:
+    from fastapi import HTTPException
+    from app.main import create_unified_order
+
+    if not items:
+        raise AgentDraftError("请至少保留一项检查")
+    mode, visit = _pick_visit(ctx, {**proposal, "create_new": False}, requested_visit)
+    if mode != "use" or visit is None or (visit.status or "") == "closed":
+        raise AgentDraftError("检查单必须挂在一份未结束病历上。请先点选，或先确认新建病历。不会自动新建病历。")
+    if visit.pet_id != ctx.pet.id or visit.customer_id != ctx.customer.id:
+        raise AgentDraftError("这份病历不属于当前锁定的客户和宠物")
+    rows = []
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None or not item.is_active or not is_exam_catalog_item(item):
+            raise AgentDraftError("有检查项目已经不存在、已停用或不属于检查目录")
+        if ctx.store and (item.store or "") not in ("", ctx.store):
+            raise AgentDraftError("有检查项目不属于当前门店")
+        if item.is_controlled or controlled_drug_match(db, item.name):
+            raise AgentDraftError(f"「{item.name}」按管控药处理，对话不开检查单")
+        qty = _positive_float(row.get("quantity") or 1, f"「{item.name}」的数量", 10000)
+        rows.append({
+            "item_id": item.id,
+            "order_type": "exam",
+            "quantity": qty,
+            "unit_price": _nonnegative_float(row.get("unit_price")),
+            "notes": "",
+        })
+    try:
+        batch = create_unified_order(
+            db, visit, rows,
+            operator=ctx.username,
+            op_store=ctx.store,
+            order_date=_date_or_today(str(fields.get("order_date") or "")),
+            vet_name=(visit.vet_name or ctx.actor or "")[:80],
+            notes=_plain(fields.get("notes"), 4000),
+        )
+    except AgentDraftError:
+        raise
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else "检查单没有写入"
+        raise AgentDraftError(detail, exc.status_code)
+    except ValueError as exc:
+        raise AgentDraftError(str(exc) or "检查单没有写入")
+    try:
+        refs = json.loads(batch.documents_json or "[]")
+    except Exception:
+        refs = []
+    exam_id = next((int(ref.get("id") or 0) for ref in refs if isinstance(ref, dict) and ref.get("type") == "exam"), 0)
+    ctx.session.visit_id = visit.id
+    return {
+        "message": "检查单已按统一开单写入，未自动收款，也未上传报告。",
+        "result_id": exam_id or batch.id,
+        "exam_order_id": exam_id,
+        "batch_id": batch.id,
+        "visit_id": visit.id,
+    }
+
+
 _CONFIRMERS = {
     "visit_chart": _confirm_visit,
     "prescription": _confirm_prescription,
+    "exam": _confirm_exam,
     "anesthesia_order": _confirm_anesthesia_order,
     "anesthesia_monitor": _confirm_monitor,
     "grooming": _confirm_grooming,
