@@ -576,6 +576,23 @@ def prepare_visit_chart(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[
     return proposal, []
 
 
+def _prescription_visit_plan(ctx: TurnContext) -> tuple[list[dict], int | None, str]:
+    """处方是草稿：一份未结束就挂上，多份必须点选，没有则不挂，也不新建病历。"""
+    if len(ctx.opens) == 1:
+        visit = ctx.opens[0]
+        return [], visit.id, f"将挂到未结束病历 #{visit.id}。不会因此新建病历。"
+    if not ctx.opens:
+        return [], None, "该宠物没有未结束病历，这份草稿不挂病历，也不会因此新建病历。"
+    selected = None
+    if ctx.session.visit_id and any(row.id == ctx.session.visit_id for row in ctx.opens):
+        selected = ctx.session.visit_id
+    hint = "该宠物有多份未结束病历，请点选要挂上的一份。"
+    if selected:
+        hint += f"已从病历进入，预选病历 #{selected}。"
+    hint += "不点选不能保存。这是草稿，不会新建病历。"
+    return [_visit_choice(row) for row in ctx.opens], selected, hint
+
+
 def prepare_prescription(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
     if not can_chart(ctx.user):
         return None, ["开处方草稿只开放给医生账号。"]
@@ -584,9 +601,11 @@ def prepare_prescription(ctx: TurnContext, raw: dict) -> tuple[dict | None, list
     items, warnings = _loose_prescription_items(ctx.db, raw.get("items"))
     if not items:
         return None, warnings
+    choices, selected, visit_hint = _prescription_visit_plan(ctx)
     proposal = _base_proposal(
         "prescription", "处方草稿",
-        "确认后只保存处方草稿：不绑定库存，不扣库存，不生成收费单，不发药。管控药不能保存。正式开具请走统一开单。",
+        "确认后只保存处方草稿：不绑定库存，不扣库存，不生成收费单，不发药。管控药不能保存。正式开具请走统一开单。"
+        + visit_hint,
         "确认保存处方草稿",
     )
     proposal["fields"] = {"notes": _plain(raw.get("notes"), 2000)}
@@ -597,6 +616,9 @@ def prepare_prescription(ctx: TurnContext, raw: dict) -> tuple[dict | None, list
         _spec("dose_unit", "剂量单位"), _spec("times_per_day", "每天几次"), _spec("duration_days", "天数"),
         _spec("instructions", "客户可见用法"), _spec("quantity_num", "数量"), _spec("quantity_unit", "数量单位"),
     ]
+    proposal["choices"] = choices
+    proposal["visit_id"] = selected
+    proposal["create_new"] = False
     return proposal, warnings
 
 
@@ -761,19 +783,7 @@ def prepare_grooming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str
     if assistant and assistant not in set(ctx.catalog["groomers"]):
         warnings.append("助理不在当前门店名单里，已留空。")
         assistant = ""
-    deducts = [row["name"] for row in items if row["deduct_qty"] > 0]
-    effect = "确认后按员工端美容开单同样写入，美容单状态为有效。"
-    if deducts:
-        effect += "非服务项目会出库：" + "、".join(
-            f"{row['name']} {row['stock_note']}" for row in items if row["deduct_qty"] > 0
-        ) + "。"
-    else:
-        effect += "本次项目都是服务，不扣库存。"
-    if sum(row["subtotal"] for row in items) > 0:
-        effect += "金额大于 0 时会生成未收款收费单，不会自动收款。"
-    else:
-        effect += "金额为 0 时不生成收费单。"
-    proposal = _base_proposal("grooming", "美容 / 洗澡单", effect, "确认开美容单")
+    proposal = _base_proposal("grooming", "美容 / 洗澡单", "", "确认开美容单")
     proposal["fields"] = {
         "groomer_name": groomer, "assistant_name": assistant,
         "order_date": beijing_today().isoformat(),
@@ -791,6 +801,7 @@ def prepare_grooming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str
         _spec("name", "项目", True), _spec("quantity", "数量"), _spec("unit_price", "单价"),
         _spec("stock_note", "库存", True),
     ]
+    _apply_quote(proposal, quote_grooming(ctx.db, items))
     return proposal, warnings
 
 
@@ -799,14 +810,7 @@ def prepare_sales(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
     items = _prepare_named_lines(ctx.catalog["goods"], raw.get("items"), warnings, "商品")
     if not items:
         return None, warnings
-    bits = [f"{row['name']} {row['stock_note']}" for row in items]
-    effect = (
-        "确认后按桌面销售单同样写入，状态为待处理，不自动收款，也不挂到病历。"
-        "有库存的品目会按现有出库规则扣减（服务不扣，整瓶计费向上取整，员工内购改成进价）。"
-        + " ".join(bits)
-        + "。金额大于 0 时生成一张未关联病历的未收款收费单；金额为 0 时不生成收费单。"
-    )
-    proposal = _base_proposal("sales", "商品单", effect, "确认开商品单")
+    proposal = _base_proposal("sales", "商品单", "", "确认开商品单")
     proposal["fields"] = {"order_date": beijing_today().isoformat(), "notes": _plain(raw.get("notes"), 2000)}
     proposal["field_specs"] = [_spec("order_date", "日期"), _spec("notes", "备注")]
     proposal["items"] = items
@@ -814,6 +818,7 @@ def prepare_sales(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]]:
         _spec("name", "商品", True), _spec("quantity", "数量"), _spec("unit_price", "单价"),
         _spec("stock_note", "库存", True),
     ]
+    _apply_quote(proposal, quote_sales(ctx.db, items, ctx.customer.id))
     return proposal, warnings
 
 
@@ -857,14 +862,7 @@ def prepare_vaccine(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]
         vaccine_type = "other"
     price = _nonnegative_float(matched.sell_price if raw.get("unit_price") in (None, "") else raw.get("unit_price"))
     is_free = bool(raw.get("is_free"))
-    effect = "确认后按员工端疫苗开单写入接种记录，并固定出库 1。不自动收款。"
-    if is_free:
-        effect += "草稿标明免费，确认后不生成收费单。"
-    elif price > 0:
-        effect += f"将按单价 {price:g} 生成未收款收费单。"
-    else:
-        effect += "金额为 0，不生成收费单。"
-    proposal = _base_proposal("vaccine", "疫苗", effect, "确认开疫苗")
+    proposal = _base_proposal("vaccine", "疫苗", "", "确认开疫苗")
     proposal["fields"] = {
         "item_id": matched.id, "item_name": matched.name,
         "vet_name": _pick_vet(ctx, str(raw.get("vet_name") or ""), warnings),
@@ -884,6 +882,7 @@ def prepare_vaccine(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[str]
         _spec("batch_no", "批号"), _spec("unit_price", "单价"), _spec("is_free", "免费"),
         _spec("stock_note", "库存", True), _spec("notes", "备注"),
     ]
+    _apply_quote(proposal, quote_vaccine(ctx.db, proposal["fields"]))
     return proposal, warnings
 
 
@@ -903,11 +902,7 @@ def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[st
     qty = _positive_float(raw.get("quantity") or 1, "驱虫数量", 10000)
     price = _nonnegative_float(matched.sell_price if raw.get("unit_price") in (None, "") else raw.get("unit_price"))
     weight = raw.get("weight_kg")
-    effect = (
-        f"确认后按员工端驱虫开单写入记录，并出库 { _trim_num(qty) }{matched.unit or ''}。"
-        "金额大于 0 时生成未收款收费单，不会自动收款。体重沿用页面必填。"
-    )
-    proposal = _base_proposal("deworming", "驱虫", effect, "确认开驱虫")
+    proposal = _base_proposal("deworming", "驱虫", "", "确认开驱虫")
     proposal["fields"] = {
         "item_id": matched.id, "item_name": matched.name,
         "vet_name": _pick_vet(ctx, str(raw.get("vet_name") or ""), warnings),
@@ -920,7 +915,7 @@ def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[st
         "next_due_date": "",
         "batch_no": _plain(raw.get("batch_no"), 80),
         "notes": _plain(raw.get("notes"), 2000),
-        "stock_note": f"将出库 {_trim_num(qty)}{matched.unit or ''}",
+        "stock_note": "",
     }
     proposal["field_specs"] = [
         _spec("item_name", "驱虫药", True), _spec("vet_name", "医生"), _spec("order_date", "日期"),
@@ -928,6 +923,7 @@ def prepare_deworming(ctx: TurnContext, raw: dict) -> tuple[dict | None, list[st
         _spec("quantity", "数量"), _spec("unit_price", "单价"), _spec("next_due_date", "下次日期"),
         _spec("batch_no", "批号"), _spec("stock_note", "库存", True), _spec("notes", "备注"),
     ]
+    _apply_quote(proposal, quote_deworming(ctx.db, proposal["fields"]))
     return proposal, warnings
 
 
@@ -1347,6 +1343,169 @@ def _times_label(times: float) -> str:
     return f"一天{times:g}次"
 
 
+def _outbound_note(item: InventoryItem, qty: float) -> tuple[str, float]:
+    note, billed = _stock_note(item, qty)
+    if item.single_use_pack and abs(billed - qty) > 1e-6:
+        note = f"将出库 {_trim_num(billed)}{item.unit or ''}（录入 {_trim_num(qty)}，整瓶计费向上取整）"
+    return note, billed
+
+
+def _invoice_sentence(creates: bool, *, standalone: bool = False) -> str:
+    if not creates:
+        return "按当前金额不生成收费单。不自动收款。"
+    if standalone:
+        return "将生成一张未关联病历的未收款收费单。不自动收款。"
+    return "将生成未收款收费单。不自动收款。"
+
+
+def _join_lines(lines: list[dict]) -> str:
+    return "；".join(f"{line['name']}：{line['stock_note']}" for line in lines)
+
+
+def quote_grooming(db: Session, items: list[dict]) -> dict[str, Any]:
+    lines = []
+    total = 0.0
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None:
+            raise AgentDraftError("有美容项目已经不存在")
+        qty = _positive_float(row.get("quantity") or 1, f"「{item.name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        note, billed = _outbound_note(item, qty)
+        subtotal = round(qty * price, 2)
+        total += subtotal
+        lines.append({
+            "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+            "stock_note": note, "unit_price": price, "subtotal": subtotal,
+        })
+    creates = total > 0
+    effect = "确认后按员工端美容开单写入，状态为有效。" + _join_lines(lines) + "。" + _invoice_sentence(creates)
+    return {"effect": effect, "lines": lines, "creates_invoice": creates}
+
+
+def quote_sales(db: Session, items: list[dict], customer_id: int) -> dict[str, Any]:
+    from app.main import _apply_internal_pricing, _apply_single_use_pack_billing
+
+    built = []
+    originals = []
+    for row in items:
+        item = db.get(InventoryItem, int(row.get("item_id") or 0))
+        if item is None or not item.is_active or item.category not in {"product", "consumable"}:
+            raise AgentDraftError("有商品不存在、已停用或不属于商品单范围")
+        if item.is_controlled:
+            raise AgentDraftError(f"「{item.name}」是管控药，不能从商品单出库")
+        qty = _positive_float(row.get("quantity") or 1, f"「{item.name}」的数量", 10000)
+        price = _nonnegative_float(row.get("unit_price"))
+        built.append({
+            "item_id": item.id, "item_name": item.name, "quantity": qty,
+            "unit_price": price, "subtotal": round(price * qty, 2),
+        })
+        originals.append((item, qty))
+    _apply_single_use_pack_billing(db, built)
+    _apply_internal_pricing(db, built, customer_id)
+    total = round(sum(float(row["subtotal"] or 0) for row in built), 2)
+    lines = []
+    for (item, qty), priced in zip(originals, built):
+        note, billed = _outbound_note(item, qty)
+        lines.append({
+            "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+            "stock_note": note, "unit_price": priced["unit_price"], "subtotal": priced["subtotal"],
+        })
+    creates = total > 0
+    effect = (
+        "确认后按桌面销售单写入，状态为待处理，不挂病历。"
+        + _join_lines(lines) + "。"
+        + _invoice_sentence(creates, standalone=True)
+        + "服务不扣库存，整瓶计费向上取整，员工内购改成进价。"
+    )
+    return {"effect": effect, "lines": lines, "creates_invoice": creates}
+
+
+def quote_vaccine(db: Session, fields: dict) -> dict[str, Any]:
+    item = db.get(InventoryItem, int(fields.get("item_id") or 0))
+    if item is None:
+        raise AgentDraftError("疫苗已经不存在")
+    note, billed = _outbound_note(item, 1.0)
+    is_free = str(fields.get("is_free") or "") in {"是", "true", "1", "yes"}
+    price = _nonnegative_float(fields.get("unit_price"))
+    creates = (not is_free) and price > 0
+    line = {
+        "name": item.name or "", "quantity": 1.0, "deduct_qty": billed,
+        "stock_note": note, "unit_price": 0 if is_free else price, "subtotal": price if creates else 0,
+    }
+    effect = (
+        f"确认后按员工端疫苗开单写入接种记录。{item.name}：{note}。"
+        "数量固定按 1 出库，再按整瓶规则取整。"
+        + _invoice_sentence(creates)
+    )
+    return {"effect": effect, "lines": [line], "creates_invoice": creates}
+
+
+def quote_deworming(db: Session, fields: dict) -> dict[str, Any]:
+    item = db.get(InventoryItem, int(fields.get("item_id") or 0))
+    if item is None:
+        raise AgentDraftError("驱虫药已经不存在")
+    qty = _positive_float(fields.get("quantity") or 1, "驱虫数量", 10000)
+    note, billed = _outbound_note(item, qty)
+    price = _nonnegative_float(fields.get("unit_price"))
+    subtotal = round(qty * price, 2)
+    creates = subtotal > 0
+    line = {
+        "name": item.name or "", "quantity": qty, "deduct_qty": billed,
+        "stock_note": note, "unit_price": price, "subtotal": subtotal,
+    }
+    effect = (
+        f"确认后按员工端驱虫开单写入记录。{item.name}：{note}。体重沿用页面必填。"
+        + _invoice_sentence(creates)
+    )
+    return {"effect": effect, "lines": [line], "creates_invoice": creates}
+
+
+def quote_proposal(db, ctx: TurnContext, kind: str, fields: dict, items: list[dict], proposal: dict) -> dict[str, Any]:
+    if kind == "grooming":
+        return quote_grooming(db, items)
+    if kind == "sales":
+        return quote_sales(db, items, ctx.customer.id if ctx.customer else 0)
+    if kind == "vaccine":
+        return quote_vaccine(db, fields)
+    if kind == "deworming":
+        return quote_deworming(db, fields)
+    return {"effect": proposal.get("effect") or "", "lines": [], "creates_invoice": False}
+
+
+def _apply_quote(proposal: dict, quote: dict) -> None:
+    proposal["effect"] = quote["effect"]
+    lines = quote.get("lines") or []
+    items = proposal.get("items") or []
+    if items and lines and len(items) == len(lines):
+        for row, line in zip(items, lines):
+            row["stock_note"] = line["stock_note"]
+            row["deduct_qty"] = line["deduct_qty"]
+    if lines and isinstance(proposal.get("fields"), dict) and "stock_note" in proposal["fields"]:
+        proposal["fields"]["stock_note"] = lines[0]["stock_note"]
+
+
+def _payload_parts(proposal: dict, payload: dict) -> tuple[dict, list[dict], int]:
+    fields = _edited_fields(proposal, (payload or {}).get("fields") if isinstance(payload, dict) else {})
+    items = _edited_items(proposal, (payload or {}).get("items") if isinstance(payload, dict) else None)
+    requested_visit = int((payload or {}).get("visit_id") or 0)
+    return fields, items, requested_visit
+
+
+def preview_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> dict[str, Any]:
+    """按当前字段和数量重算出库说明。不落库。"""
+    require_locked(ctx.session)
+    row, proposal = _message_for_confirm(db, ctx.session, message_id)
+    if row.proposal_status == "confirmed":
+        raise AgentDraftError("这份草稿已经写入", 400)
+    fields, items, _requested = _payload_parts(proposal, payload or {})
+    quote = quote_proposal(db, ctx, row.proposal_kind, fields, items, proposal)
+    return {
+        "ok": True, "wrote": False, "effect": quote["effect"], "lines": quote["lines"],
+        "creates_invoice": quote["creates_invoice"],
+    }
+
+
 def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> dict[str, Any]:
     require_locked(ctx.session)
     if ctx.customer is None:
@@ -1359,9 +1518,15 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
         raise AgentDraftError("仅医生账号可以写入病历和处方草稿", 403)
     if kind in {"visit_chart", "prescription", "anesthesia_order", "anesthesia_monitor", "grooming", "vaccine", "deworming"} and ctx.pet is None:
         raise AgentDraftError("请先点选一只宠物", 400)
-    fields = _edited_fields(proposal, (payload or {}).get("fields") if isinstance(payload, dict) else {})
-    items = _edited_items(proposal, (payload or {}).get("items") if isinstance(payload, dict) else None)
-    requested_visit = int((payload or {}).get("visit_id") or 0)
+    fields, items, requested_visit = _payload_parts(proposal, payload or {})
+    quote = quote_proposal(db, ctx, kind, fields, items, proposal)
+    _apply_quote({"items": items, "fields": fields, "effect": proposal.get("effect")}, quote)
+    proposal["effect"] = quote["effect"]
+    if items and quote["lines"] and len(items) == len(quote["lines"]):
+        proposal["items"] = items
+    if isinstance(proposal.get("fields"), dict) and quote["lines"] and "stock_note" in proposal["fields"]:
+        proposal["fields"]["stock_note"] = quote["lines"][0]["stock_note"]
+        fields["stock_note"] = quote["lines"][0]["stock_note"]
     handler = _CONFIRMERS.get(kind)
     if handler is None:
         raise AgentDraftError("这一种单据这一期还不能确认写入", 400)
@@ -1376,7 +1541,11 @@ def confirm_proposal(db, ctx: TurnContext, message_id: int, payload: dict) -> di
         "result_id": result.get("result_id"), "kind": kind,
     })
     db.commit()
-    result.update({"ok": True, "already": False, "wrote": True})
+    result.update({
+        "ok": True, "already": False, "wrote": True,
+        "effect": quote["effect"], "lines": quote["lines"],
+        "creates_invoice": quote["creates_invoice"],
+    })
     return result
 
 

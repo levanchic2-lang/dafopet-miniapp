@@ -178,7 +178,12 @@ class StaffAgentDraftTests(unittest.TestCase):
                 name="体外驱虫", category="antiparasitic", is_service=False, is_controlled=False,
                 unit="支", stock_qty=9, sell_price=40, store="横岗店", is_active=True,
             )
-            db.add_all([safe, controlled, bath, spray, food, vaccine, deworm])
+            saline = InventoryItem(
+                name="生理盐水", category="product", is_service=False, is_controlled=False,
+                single_use_pack=True, unit2_ratio=10, unit="ml",
+                stock_qty=100, sell_price=10, store="横岗店", is_active=True,
+            )
+            db.add_all([safe, controlled, bath, spray, food, vaccine, deworm, saline])
             db.commit()
             cls.customer_id = customer.id
             cls.twin_id = twin.id
@@ -197,6 +202,7 @@ class StaffAgentDraftTests(unittest.TestCase):
             cls.food_id = food.id
             cls.vaccine_id = vaccine.id
             cls.deworm_id = deworm.id
+            cls.saline_id = saline.id
         finally:
             db.close()
         import app.main as main_module
@@ -463,6 +469,9 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertFalse(drafted.json()["wrote"])
         card = self._pending(drafted.json(), "prescription")[0]
         self.assertEqual([item["drug_name"] for item in card["proposal"]["items"]], ["阿莫西林"])
+        self.assertEqual(card["proposal"]["visit_id"], self.single_visit_id)
+        self.assertEqual(card["proposal"]["choices"], [])
+        self.assertIn(f"将挂到未结束病历 #{self.single_visit_id}", card["proposal"]["effect"])
         db = SessionLocal()
         try:
             self.assertEqual(_counts(db), before)
@@ -496,7 +505,10 @@ class StaffAgentDraftTests(unittest.TestCase):
             self.assertEqual(after["invoices"], before["invoices"])
             self.assertEqual(after["transactions"], before["transactions"])
             self.assertEqual(after["ledgers"], before["ledgers"])
-            audit = db.query(AuditLog).filter(AuditLog.action == "staff_miniapp_agent_confirm_prescription").one()
+            audit = db.query(AuditLog).filter(
+                AuditLog.action == "staff_miniapp_agent_confirm_prescription",
+                AuditLog.detail.like(f'%"result_id": {presc.id}%'),
+            ).one()
             self.assertNotIn(PHONE, audit.detail or "")
             self.assertNotIn("横岗客户", audit.detail or "")
         finally:
@@ -528,6 +540,217 @@ class StaffAgentDraftTests(unittest.TestCase):
         }]})
         self.assertEqual(blocked.status_code, 400, blocked.text)
         self.assertIn("管控", blocked.json()["detail"])
+
+    def _preview(self, message_id, body, headers=None):
+        return self.client.post(
+            f"/api/staff-miniapp/agent/proposals/{message_id}/preview",
+            json=body, headers=headers or self.doctor,
+        )
+
+    def test_prescription_choices_follow_open_visits(self):
+        self._lock(self.customer_id, self.pet_id)
+        drafted = self._draft("给豆豆开阿莫西林", {
+            "reply": "处方草稿。",
+            "drafts": [{"kind": "prescription", "items": [{
+                "drug_name": "阿莫西林", "route": "口服", "dose_amount": 1, "dose_unit": "片",
+                "times_per_day": 2, "duration_days": "3", "instructions": "随餐",
+                "quantity_num": 6, "quantity_unit": "片",
+            }]}],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        card = self._pending(drafted.json(), "prescription")[0]
+        choice_ids = [row["id"] for row in card["proposal"]["choices"]]
+        self.assertCountEqual(choice_ids, [self.main_visit_id, self.edge_visit_id])
+        self.assertIsNone(card["proposal"]["visit_id"])
+        db = SessionLocal()
+        try:
+            before = db.query(Prescription).count()
+            visits = db.query(Visit).filter(Visit.pet_id == self.pet_id).count()
+        finally:
+            db.close()
+        missing = self._confirm(card["id"], {
+            "fields": card["proposal"]["fields"], "items": card["proposal"]["items"], "visit_id": 0,
+        })
+        self.assertEqual(missing.status_code, 400, missing.text)
+        self.assertIn("点选", missing.json()["detail"])
+        saved = self._confirm(card["id"], {
+            "fields": card["proposal"]["fields"], "items": card["proposal"]["items"],
+            "visit_id": self.edge_visit_id,
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        db = SessionLocal()
+        try:
+            presc = db.get(Prescription, saved.json()["prescription_id"])
+            self.assertEqual(presc.status, "draft")
+            self.assertEqual(presc.visit_id, self.edge_visit_id)
+            self.assertEqual(db.query(Prescription).count(), before + 1)
+            self.assertEqual(db.query(Visit).filter(Visit.pet_id == self.pet_id).count(), visits)
+        finally:
+            db.close()
+
+        self.client.post("/api/staff-miniapp/agent/unlock", headers=self.doctor)
+        self._lock(self.customer_id, self.bare_id)
+        bare = self._draft("小黑没有病历，先存阿莫西林草稿", {
+            "reply": "不挂病历。",
+            "drafts": [{"kind": "prescription", "items": [{
+                "drug_name": "阿莫西林", "route": "口服", "dose_amount": 1, "dose_unit": "片",
+                "times_per_day": 1, "duration_days": "1", "instructions": "随餐",
+                "quantity_num": 1, "quantity_unit": "片",
+            }]}],
+        })
+        bare_card = self._pending(bare.json(), "prescription")[0]
+        self.assertEqual(bare_card["proposal"]["choices"], [])
+        self.assertIsNone(bare_card["proposal"]["visit_id"])
+        self.assertIn("不挂病历", bare_card["proposal"]["effect"])
+        self.assertIn("不会因此新建", bare_card["proposal"]["effect"])
+        db = SessionLocal()
+        try:
+            bare_visits = db.query(Visit).filter(Visit.pet_id == self.bare_id).count()
+        finally:
+            db.close()
+        unattached = self._confirm(bare_card["id"], {
+            "fields": bare_card["proposal"]["fields"], "items": bare_card["proposal"]["items"],
+        })
+        self.assertEqual(unattached.status_code, 200, unattached.text)
+        db = SessionLocal()
+        try:
+            row = db.get(Prescription, unattached.json()["prescription_id"])
+            self.assertIsNone(row.visit_id)
+            self.assertEqual(row.status, "draft")
+            self.assertEqual(db.query(Visit).filter(Visit.pet_id == self.bare_id).count(), bare_visits)
+        finally:
+            db.close()
+
+        self.client.post("/api/staff-miniapp/agent/unlock", headers=self.doctor)
+        opened = self.client.get(
+            f"/api/staff-miniapp/agent?visit_id={self.main_visit_id}", headers=self.doctor,
+        )
+        self.assertEqual(opened.status_code, 200, opened.text)
+        self.assertEqual(opened.json()["identity"]["visit_id"], self.main_visit_id)
+        preselected = self._draft("从这份病历开阿莫西林", {
+            "reply": "预选病历。",
+            "drafts": [{"kind": "prescription", "items": [{
+                "drug_name": "阿莫西林", "route": "口服", "dose_amount": 1, "dose_unit": "片",
+                "times_per_day": 1, "duration_days": "2", "instructions": "随餐",
+                "quantity_num": 2, "quantity_unit": "片",
+            }]}],
+        })
+        picked = self._pending(preselected.json(), "prescription")[0]
+        self.assertEqual(picked["proposal"]["visit_id"], self.main_visit_id)
+        self.assertCountEqual(
+            [row["id"] for row in picked["proposal"]["choices"]],
+            [self.main_visit_id, self.edge_visit_id],
+        )
+
+    def test_changed_quantity_preview_matches_stock(self):
+        self._lock(self.customer_id, self.single_id)
+        drafted = self._draft("洗澡、盐水、疫苗和驱虫", {
+            "reply": "四张。",
+            "drafts": [
+                {"kind": "grooming", "groomer_name": "横岗美容", "items": [
+                    {"name": "基础洗澡", "quantity": 1},
+                    {"name": "美容喷雾", "quantity": 1},
+                ]},
+                {"kind": "sales", "items": [{"name": "生理盐水", "quantity": 1}]},
+                {"kind": "vaccine", "name": "猫三联", "vet_name": "横岗医生"},
+                {"kind": "deworming", "name": "体外驱虫", "vet_name": "横岗医生", "weight_kg": 4.2, "quantity": 2},
+            ],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        cards = {kind: self._pending(drafted.json(), kind)[0] for kind in ("grooming", "sales", "vaccine", "deworming")}
+        self.assertIn("将出库 1", cards["grooming"]["proposal"]["effect"])
+        self.assertIn("将出库 10", cards["sales"]["proposal"]["effect"])
+        self.assertIn("将出库 2", cards["deworming"]["proposal"]["effect"])
+        db = SessionLocal()
+        try:
+            before = _counts(db)
+            spray = float(db.get(InventoryItem, self.spray_id).stock_qty)
+            saline = float(db.get(InventoryItem, self.saline_id).stock_qty)
+            vaccine = float(db.get(InventoryItem, self.vaccine_id).stock_qty)
+            deworm = float(db.get(InventoryItem, self.deworm_id).stock_qty)
+        finally:
+            db.close()
+
+        groom_items = [dict(row) for row in cards["grooming"]["proposal"]["items"]]
+        for row in groom_items:
+            if row["name"] == "美容喷雾":
+                row["quantity"] = 3
+        groom_body = {"fields": cards["grooming"]["proposal"]["fields"], "items": groom_items}
+        groom_preview = self._preview(cards["grooming"]["id"], groom_body)
+        self.assertEqual(groom_preview.status_code, 200, groom_preview.text)
+        groom_spray = next(row for row in groom_preview.json()["lines"] if row["name"] == "美容喷雾")
+        groom_bath = next(row for row in groom_preview.json()["lines"] if row["name"] == "基础洗澡")
+        self.assertEqual(groom_spray["deduct_qty"], 3)
+        self.assertEqual(groom_bath["deduct_qty"], 0)
+        self.assertIn("将出库 3", groom_preview.json()["effect"])
+        self.assertIn("将出库 3", groom_spray["stock_note"])
+        self.assertTrue(groom_preview.json()["creates_invoice"])
+        self.assertFalse(groom_preview.json()["wrote"])
+
+        sale_items = [dict(row) for row in cards["sales"]["proposal"]["items"]]
+        sale_items[0]["quantity"] = 15
+        sale_body = {"fields": cards["sales"]["proposal"]["fields"], "items": sale_items}
+        sale_preview = self._preview(cards["sales"]["id"], sale_body)
+        self.assertEqual(sale_preview.status_code, 200, sale_preview.text)
+        sale_line = sale_preview.json()["lines"][0]
+        self.assertEqual(sale_line["deduct_qty"], 20)
+        self.assertIn("将出库 20", sale_preview.json()["effect"])
+        self.assertIn("将出库 20", sale_line["stock_note"])
+        self.assertIn("整瓶", sale_line["stock_note"])
+        self.assertTrue(sale_preview.json()["creates_invoice"])
+
+        vaccine_fields = dict(cards["vaccine"]["proposal"]["fields"])
+        vaccine_fields["unit_price"] = 0
+        vaccine_fields["quantity"] = 9
+        vaccine_body = {"fields": vaccine_fields, "items": []}
+        vaccine_preview = self._preview(cards["vaccine"]["id"], vaccine_body)
+        self.assertEqual(vaccine_preview.status_code, 200, vaccine_preview.text)
+        self.assertEqual(vaccine_preview.json()["lines"][0]["deduct_qty"], 1)
+        self.assertIn("将出库 1", vaccine_preview.json()["effect"])
+        self.assertIn("将出库 1", vaccine_preview.json()["lines"][0]["stock_note"])
+        self.assertFalse(vaccine_preview.json()["creates_invoice"])
+        self.assertIn("不生成收费单", vaccine_preview.json()["effect"])
+
+        deworm_fields = dict(cards["deworming"]["proposal"]["fields"])
+        deworm_fields["quantity"] = 5
+        deworm_body = {"fields": deworm_fields, "items": []}
+        deworm_preview = self._preview(cards["deworming"]["id"], deworm_body)
+        self.assertEqual(deworm_preview.status_code, 200, deworm_preview.text)
+        self.assertEqual(deworm_preview.json()["lines"][0]["deduct_qty"], 5)
+        self.assertIn("将出库 5", deworm_preview.json()["effect"])
+        self.assertIn("将出库 5", deworm_preview.json()["lines"][0]["stock_note"])
+        self.assertTrue(deworm_preview.json()["creates_invoice"])
+
+        db = SessionLocal()
+        try:
+            self.assertEqual(_counts(db), before)
+            self.assertEqual(db.get(InventoryItem, self.saline_id).stock_qty, saline)
+        finally:
+            db.close()
+
+        for kind, body, preview in (
+            ("grooming", groom_body, groom_preview),
+            ("sales", sale_body, sale_preview),
+            ("vaccine", vaccine_body, vaccine_preview),
+            ("deworming", deworm_body, deworm_preview),
+        ):
+            saved = self._confirm(cards[kind]["id"], body)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["creates_invoice"], preview.json()["creates_invoice"])
+            self.assertEqual(
+                [row["deduct_qty"] for row in saved.json()["lines"]],
+                [row["deduct_qty"] for row in preview.json()["lines"]],
+            )
+            self.assertIn(preview.json()["lines"][0]["stock_note"], saved.json()["effect"])
+        db = SessionLocal()
+        try:
+            self.assertEqual(db.get(InventoryItem, self.spray_id).stock_qty, spray - 3)
+            self.assertEqual(db.get(InventoryItem, self.saline_id).stock_qty, saline - 20)
+            self.assertEqual(db.get(InventoryItem, self.vaccine_id).stock_qty, vaccine - 1)
+            self.assertEqual(db.get(InventoryItem, self.deworm_id).stock_qty, deworm - 5)
+            self.assertEqual(db.query(Invoice).count(), before["invoices"] + 3)
+        finally:
+            db.close()
 
     def test_anesthesia_order_and_monitor_wait_for_confirm(self):
         self._lock(self.customer_id, self.single_id)
@@ -621,6 +844,7 @@ class StaffAgentDraftTests(unittest.TestCase):
             self.assertEqual(db.get(InventoryItem, self.food_id).stock_qty, food)
         finally:
             db.close()
+        saved = {}
         for kind in ("grooming", "sales", "vaccine", "deworming"):
             card = cards[kind]
             res = self._confirm(card["id"], {
@@ -628,15 +852,16 @@ class StaffAgentDraftTests(unittest.TestCase):
                 "items": card["proposal"]["items"],
             })
             self.assertEqual(res.status_code, 200, res.text)
+            saved[kind] = res.json()
         db = SessionLocal()
         try:
-            groom = db.query(GroomingOrder).filter(GroomingOrder.pet_id == self.single_id).one()
+            groom = db.get(GroomingOrder, saved["grooming"]["grooming_id"])
             self.assertEqual(groom.status, "active")
             self.assertEqual(groom.groomer_name, "横岗美容")
             invoice = db.get(Invoice, groom.invoice_id)
             self.assertEqual(invoice.payment_status, "unpaid")
             self.assertEqual(db.get(InventoryItem, self.spray_id).stock_qty, spray - 1)
-            sale = db.query(SalesOrder).filter(SalesOrder.customer_id == self.customer_id).one()
+            sale = db.get(SalesOrder, saved["sales"]["sales_order_id"])
             self.assertEqual(sale.status, "pending")
             self.assertEqual(sale.payment_method, "")
             self.assertIsNone(sale.visit_id)
@@ -644,9 +869,9 @@ class StaffAgentDraftTests(unittest.TestCase):
             sale_invoice = db.query(Invoice).filter(Invoice.notes.like(f"%销售单 #{sale.id}%")).one()
             self.assertEqual(sale_invoice.payment_status, "unpaid")
             self.assertIsNone(sale_invoice.visit_id)
-            self.assertEqual(db.query(Vaccination).filter(Vaccination.pet_id == self.single_id).count(), 1)
+            self.assertEqual(db.query(Vaccination).filter(Vaccination.pet_id == self.single_id).count(), before["vaccines"] + 1)
             self.assertEqual(db.get(InventoryItem, self.vaccine_id).stock_qty, vaccine - 1)
-            self.assertEqual(db.query(DewormingRecord).filter(DewormingRecord.pet_id == self.single_id).count(), 1)
+            self.assertEqual(db.query(DewormingRecord).filter(DewormingRecord.pet_id == self.single_id).count(), before["deworm"] + 1)
             self.assertEqual(db.get(InventoryItem, self.deworm_id).stock_qty, deworm - 2)
             paid = db.query(Invoice).filter(Invoice.payment_status == "paid").count()
             self.assertEqual(paid, 0)

@@ -260,19 +260,30 @@ Page({
     }
   },
 
-  confirmProposal(e) {
+  async confirmProposal(e) {
     const index = Number(e.currentTarget.dataset.index);
     const message = this.data.messages[index];
     if (!message || this.data.busy || !message.form || !message.proposal) return;
     const identity = this.data.identity || {};
     const who = [identity.customer_name, identity.pet_name].filter(Boolean).join(" / ");
-    const lines = (message.form.items || []).map((item) => {
-      const name = item.name || item.drug_name || item.item_name || "";
-      const qty = item.quantity || item.quantity_num || item.total_qty || "";
-      const price = item.unit_price == null ? "" : item.unit_price;
-      return [name, qty && ("× " + qty), price !== "" && ("单价 " + price), item.stock_note].filter(Boolean).join(" ");
+    const payload = {
+      fields: message.form.fields || {},
+      items: message.form.items || [],
+      visit_id: message.form.visit_id || 0
+    };
+    this.setData({ busy: true, error: "" });
+    let preview;
+    try {
+      preview = await staffPost(`/api/staff-miniapp/agent/proposals/${message.id}/preview`, payload);
+    } catch (err) {
+      this.setData({ busy: false, error: (err && err.detail) || "没能算出这次会出库多少" });
+      return;
+    }
+    this.setData({ busy: false });
+    const lines = (preview.lines || []).map((item) => {
+      return [item.name, item.stock_note, item.unit_price != null && item.unit_price !== "" ? ("单价 " + item.unit_price) : ""].filter(Boolean).join(" ");
     }).filter(Boolean).join("\n");
-    const content = [who, message.proposal.effect || "", lines].filter(Boolean).join("\n");
+    const content = [who, preview.effect || message.proposal.effect || "", lines].filter(Boolean).join("\n");
     wx.showModal({
       title: message.proposal.title || "确认",
       content: content.slice(0, 900),
@@ -281,11 +292,7 @@ Page({
         if (!res.confirm) return;
         this.setData({ busy: true, error: "" });
         try {
-          const result = await staffPost(`/api/staff-miniapp/agent/proposals/${message.id}/confirm`, {
-            fields: message.form.fields || {},
-            items: message.form.items || [],
-            visit_id: message.form.visit_id || 0
-          });
+          const result = await staffPost(`/api/staff-miniapp/agent/proposals/${message.id}/confirm`, payload);
           this.applyState(result);
           wx.showToast({ title: "已写入", icon: "success" });
         } catch (err) {

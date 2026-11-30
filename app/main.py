@@ -10157,6 +10157,28 @@ async def api_staff_miniapp_agent_message(
     return state
 
 
+@app.post("/api/staff-miniapp/agent/proposals/{message_id}/preview")
+async def api_staff_miniapp_agent_preview(
+    message_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    """确认前按当前数量重算出库和是否生成未收款单。不落库。"""
+    from app.services.staff_agent import (
+        AgentDraftError, TurnContext, ensure_session, load_catalog, open_visits_for_pet, preview_proposal,
+    )
+
+    user = _staff_agent_user(request, db)
+    session = ensure_session(db, user.username or "")
+    customer = db.get(Customer, session.locked_customer_id) if session.locked_customer_id else None
+    pet = db.get(Pet, session.locked_pet_id) if session.locked_pet_id else None
+    store = (user.store or "").strip()
+    opens = open_visits_for_pet(db, pet, store) if pet is not None else []
+    ctx = TurnContext(db, user, session, customer, pet, load_catalog(db, store), "", opens)
+    try:
+        return preview_proposal(db, ctx, message_id, payload or {})
+    except AgentDraftError as exc:
+        _raise_agent_error(exc)
+
+
 @app.post("/api/staff-miniapp/agent/proposals/{message_id}/confirm")
 async def api_staff_miniapp_agent_confirm(
     message_id: int, request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
