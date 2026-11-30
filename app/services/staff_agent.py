@@ -1,6 +1,7 @@
 """员工小程序统一对话。
 
 先按电话、尾号、宠物名等检索并请人点选锁定，锁定后同一段对话可以连续办理。
+锁定后，本段里的查找结果从界面收起，原话仍留在库里备查；更换客户不会把已收起的结果翻出来。
 模型只产出结构化草稿。页面按钮确认后，才调用与现有开单页相同的写入逻辑。
 对话里回复「确认」不会落库。
 """
@@ -1363,15 +1364,24 @@ PREPARERS = {
 }
 
 
+_LOOKUP_KINDS = frozenset({"lookup", "lookup_context"})
+
+
+def _is_lookup_kind(kind: str) -> bool:
+    return (kind or "") in _LOOKUP_KINDS
+
+
 def _history_for_model(rows: list[StaffAgentMessage]) -> list[dict[str, str]]:
+    # 查找原文只在未锁定时给人点选，锁定后不再送进模型，避免尾号被当成下一句病情。
+    usable = [row for row in rows if not _is_lookup_kind(row.proposal_kind or "")]
     history = []
-    for row in rows[-12:]:
+    for row in usable[-12:]:
         if row.role not in {"user", "assistant"}:
             continue
         content = _plain(row.content, 1500)
         if content:
             history.append({"role": row.role, "content": content})
-        if row.proposal_kind and row.proposal_kind != "lookup" and row.proposal_status == "pending":
+        if row.proposal_kind and row.proposal_status == "pending":
             history.append({"role": "assistant", "content": f"（页面上有一份尚未确认的{row.proposal_kind}草稿）"})
     return history
 
@@ -1653,13 +1663,92 @@ def dismiss_pending(db: Session, session: StaffAgentSession) -> None:
     rows = db.query(StaffAgentMessage).filter(
         StaffAgentMessage.session_id == session.id,
         StaffAgentMessage.proposal_status == "pending",
-        StaffAgentMessage.proposal_kind != "lookup",
+        StaffAgentMessage.proposal_kind.notin_(tuple(_LOOKUP_KINDS)),
     ).all()
     for row in rows:
         row.proposal_status = "dismissed"
 
 
+def _lock_notice(customer: Customer, pet: Pet | None) -> str:
+    if pet is not None:
+        name = (pet.name or "").strip() or "未命名"
+        breed = (pet.breed or "").strip()
+        label = f"{name} · {breed}" if breed else name
+        return f"已锁定 {label}"
+    return f"已锁定 {(customer.name or '').strip() or '未命名客户'}"
+
+
+def _mark_lookup_context(row: StaffAgentMessage) -> None:
+    row.proposal_kind = "lookup_context"
+    row.proposal_status = "retired"
+
+
+def _is_plain_bubble(row: StaffAgentMessage) -> bool:
+    return not (row.proposal_kind or "") and not (row.proposal_status or "")
+
+
+def _retire_plain_predecessors(rows: list[StaffAgentMessage], index: int) -> None:
+    """旧查找没有 lookup_context 标记。候选卡前面紧挨的两句是当次检索，一并收起。"""
+    cursor = index - 1
+    if cursor < 0:
+        return
+    previous = rows[cursor]
+    if _is_plain_bubble(previous) and (previous.role or "") == "assistant":
+        _mark_lookup_context(previous)
+        cursor -= 1
+    if cursor < 0:
+        return
+    earlier = rows[cursor]
+    if _is_plain_bubble(earlier) and (earlier.role or "") == "user":
+        _mark_lookup_context(earlier)
+
+
+_LEGACY_LOOKUP_REPLIES = frozenset({
+    "找到以下客户。请在页面上点选锁定，系统不会自动猜中。",
+    "没有找到匹配的客户。这次不会新建客户，请换电话尾号、宠物名或品种再试。",
+})
+
+
+def _retire_search_turns(db: Session, session: StaffAgentSession) -> int:
+    """收起本段仍展示的查找。不删行，换客户或重新打开也不会把候选列表翻出来。"""
+    rows = db.query(StaffAgentMessage).filter(
+        StaffAgentMessage.session_id == session.id,
+    ).order_by(StaffAgentMessage.id.asc()).all()
+    retired = 0
+    for index, row in enumerate(rows):
+        kind = row.proposal_kind or ""
+        status = row.proposal_status or ""
+        if kind == "lookup" and status == "shown":
+            row.proposal_status = "retired"
+            retired += 1
+            _retire_plain_predecessors(rows, index)
+        elif kind == "lookup_context" and status == "shown":
+            row.proposal_status = "retired"
+            retired += 1
+    for index, row in enumerate(rows):
+        if not _is_plain_bubble(row) or (row.role or "") != "assistant":
+            continue
+        if (row.content or "") not in _LEGACY_LOOKUP_REPLIES:
+            continue
+        _mark_lookup_context(row)
+        retired += 1
+        if index <= 0:
+            continue
+        earlier = rows[index - 1]
+        if _is_plain_bubble(earlier) and (earlier.role or "") == "user":
+            _mark_lookup_context(earlier)
+            retired += 1
+    return retired
+
+
+def _visible_thread_row(row: StaffAgentMessage) -> bool:
+    return not (_is_lookup_kind(row.proposal_kind or "") and (row.proposal_status or "") == "retired")
+
+
 def lock_customer(db, session, customer: Customer, pet: Pet | None, actor: str, opens: list[Visit], chosen_visit: Visit | None) -> None:
+    was_locked = session.locked_at is not None and bool(session.locked_customer_id)
+    previous_customer = session.locked_customer_id
+    previous_pet = session.locked_pet_id
     dismiss_pending(db, session)
     now = stored_now()
     session.customer_id = customer.id
@@ -1674,6 +1763,11 @@ def lock_customer(db, session, customer: Customer, pet: Pet | None, actor: str, 
         session.visit_id = opens[0].id
     else:
         session.visit_id = None
+    retired = _retire_search_turns(db, session)
+    pet_id = pet.id if pet else None
+    target_changed = (not was_locked) or previous_customer != customer.id or previous_pet != pet_id
+    if retired or target_changed:
+        _add_message(db, session, role="assistant", content=_lock_notice(customer, pet))
     _touch(session)
     db.commit()
 
@@ -1697,8 +1791,14 @@ def require_locked(session: StaffAgentSession) -> None:
 
 
 def record_lookup(db, session, text: str, reply: str, candidates: list[dict]) -> None:
-    _add_message(db, session, role="user", content=text)
-    _add_message(db, session, role="assistant", content=reply)
+    _add_message(
+        db, session, role="user", content=text,
+        proposal_kind="lookup_context", proposal_status="shown",
+    )
+    _add_message(
+        db, session, role="assistant", content=reply,
+        proposal_kind="lookup_context", proposal_status="shown",
+    )
     if candidates:
         _add_message(
             db, session, role="assistant", content="",
@@ -1745,10 +1845,12 @@ def _proposal(row: StaffAgentMessage) -> dict[str, Any]:
 
 
 def _public_proposal(row: StaffAgentMessage) -> dict[str, Any] | None:
-    if not row.proposal_kind:
+    if not row.proposal_kind or row.proposal_kind == "lookup_context":
         return None
     payload = _proposal(row)
     if row.proposal_kind == "lookup":
+        if (row.proposal_status or "") == "retired":
+            return None
         return {
             "kind": "lookup", "title": "请点选客户", "status": row.proposal_status or "shown",
             "candidates": payload.get("candidates") or [], "confirm_label": "",
@@ -1831,7 +1933,8 @@ def build_state(db, session, user, *, llm_configured: bool, speech_configured: b
     store = (getattr(user, "store", "") or "").strip()
     messages = db.query(StaffAgentMessage).filter(
         StaffAgentMessage.session_id == session.id,
-    ).order_by(StaffAgentMessage.id.asc()).limit(80).all()
+    ).order_by(StaffAgentMessage.id.asc()).all()
+    visible = [row for row in messages if _visible_thread_row(row)][-80:]
     identity = _identity(db, session, store)
     return {
         "ok": True,
@@ -1843,13 +1946,13 @@ def build_state(db, session, user, *, llm_configured: bool, speech_configured: b
         "focus": focus,
         "identity": identity,
         "hint": "锁定客户后直接说要办的事。认成哪一种单据，就给出对应草稿，点确认才写入。",
-        "messages": [public_message(row) for row in messages],
+        "messages": [public_message(row) for row in visible],
     }
 
 
 def _message_for_confirm(db, session, message_id: int) -> tuple[StaffAgentMessage, dict]:
     row = db.get(StaffAgentMessage, message_id)
-    if row is None or row.session_id != session.id or not row.proposal_kind or row.proposal_kind == "lookup":
+    if row is None or row.session_id != session.id or not row.proposal_kind or _is_lookup_kind(row.proposal_kind):
         raise AgentDraftError("找不到这份待确认草稿", 404)
     if row.proposal_status == "dismissed":
         raise AgentDraftError("这份草稿已经放弃", 400)
@@ -2507,7 +2610,7 @@ _CONFIRMERS = {
 
 def dismiss_proposal(db, session, message_id: int) -> None:
     row = db.get(StaffAgentMessage, message_id)
-    if row is None or row.session_id != session.id or not row.proposal_kind or row.proposal_kind == "lookup":
+    if row is None or row.session_id != session.id or not row.proposal_kind or _is_lookup_kind(row.proposal_kind):
         raise AgentDraftError("找不到这份草稿", 404)
     if row.proposal_status == "confirmed":
         raise AgentDraftError("这份草稿已经确认，不能放弃", 400)

@@ -23,7 +23,7 @@ function decorate(messages) {
   return (messages || []).map((row) => {
     const item = Object.assign({}, row);
     const proposal = item.proposal || null;
-    if (!proposal || proposal.kind === "lookup") return item;
+    if (!proposal || proposal.kind === "lookup" || proposal.kind === "lookup_context") return item;
     const fields = fieldObject(proposal.field_specs, proposal.fields);
     const items = (proposal.items || []).map((entry) => {
       const copy = {};
@@ -43,6 +43,14 @@ function decorate(messages) {
       }))
     }));
     return item;
+  });
+}
+
+function presentThread(messages, locked) {
+  return decorate(messages).filter((item) => {
+    const proposal = item.proposal;
+    if (!proposal || proposal.kind !== "lookup") return true;
+    return !locked && proposal.status !== "retired";
   });
 }
 
@@ -136,7 +144,7 @@ Page({
     const mode = reveal === false ? "" : (reveal || "force");
     this.setData({
       identity, focus: result.focus || null, notice: result.notice || "",
-      messages: decorate(result.messages),
+      messages: presentThread(result.messages, !!result.locked),
       locked: !!result.locked, canChart: !!result.can_chart,
       llmConfigured: result.llm_configured !== false,
       speechConfigured: !!result.speech_configured
@@ -180,6 +188,14 @@ Page({
         const composerHeight = this._composerHeight || 0;
         const limit = windowHeight - composerHeight - keyboardHeight - COMPOSER_GAP_PX;
         const delta = rect.bottom - limit;
+        if (mode === "pin") {
+          if (Math.abs(delta) <= 1) return;
+          wx.pageScrollTo({
+            scrollTop: Math.max(0, Math.ceil(view.scrollTop + delta)),
+            duration: 180
+          });
+          return;
+        }
         if (delta <= 1) return;
         if (mode !== "force") {
           const distanceFromBottom = view.scrollHeight - view.scrollTop - windowHeight;
@@ -215,26 +231,33 @@ Page({
   },
 
   async lockCandidate(e) {
-    if (this.data.busy) return;
+    if (this.data.busy || this._lockFlight) return;
     const customerId = Number(e.currentTarget.dataset.customer || 0);
     const petId = Number(e.currentTarget.dataset.pet || 0);
     if (!customerId) return;
+    const scrollMode = this.data.locked ? "nudge" : "pin";
+    this._lockFlight = true;
     this.setData({ busy: true, error: "" });
     try {
       const result = await staffPost("/api/staff-miniapp/agent/lock", { customer_id: customerId, pet_id: petId });
-      this.applyState(result);
+      this.applyState(result, scrollMode);
     } catch (err) {
       this.setData({ error: (err && err.detail) || "锁定失败" });
-    } finally { this.setData({ busy: false }); }
+    } finally {
+      this._lockFlight = false;
+      this.setData({ busy: false }, () => this.syncComposerInset("nudge"));
+    }
   },
 
   async changeCustomer() {
-    if (this.data.busy) return;
-    this.setData({ busy: true, error: "" });
+    if (this.data.busy || this._lockFlight || this.data.recording) return;
+    this.data.customerId = 0;
+    this.data.petId = 0;
+    this.data.visitId = 0;
+    this.setData({ busy: true, error: "", customerId: 0, petId: 0, visitId: 0 });
     try {
       const result = await staffPost("/api/staff-miniapp/agent/unlock", {});
-      this.setData({ customerId: 0, petId: 0, visitId: 0 });
-      this.applyState(result);
+      this.applyState(result, "nudge");
     } catch (err) {
       this.setData({ error: (err && err.detail) || "没能更换客户" });
     } finally { this.setData({ busy: false }); }
