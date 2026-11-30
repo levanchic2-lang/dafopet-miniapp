@@ -31,7 +31,7 @@ from app.config import settings
 from app.database import Base, SessionLocal, _try_sqlite_migrations, engine
 from app.main import app
 from app.models import (
-    AdminUser, AnesthesiaMonitorSheet, AnesthesiaOrder, AuditLog, Customer,
+    AdminUser, AnesthesiaMonitorSheet, AnesthesiaOrder, Appointment, AuditLog, Customer,
     DewormingRecord, GroomingOrder, InventoryItem, InventoryTransaction, Invoice,
     NarcoticsLedger,     Pet, Prescription, PrescriptionItem, SalesOrder, Staff,
     StaffAgentMessage, StaffAgentSession, Vaccination, Visit,
@@ -1138,9 +1138,10 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertEqual(booked.status_code, 200, booked.text)
         reply = booked.json()["reply"]
         self._assert_reply_hides_missing_card(reply)
-        self.assertIn("不能在对话里", reply)
-        self.assertIn("日历", reply)
-        self.assertIn("没有预约草稿", reply)
+        self.assertIn("预约日期", reply)
+        self.assertIn("没有生成预约卡片", reply)
+        self.assertNotIn("不能在对话里", reply)
+        self.assertNotIn("没有预约草稿", reply)
         self.assertIn("没能生成美容草稿", reply)
         self.assertIn("在售", reply)
         self.assertIn("不会编造", reply)
@@ -1213,13 +1214,231 @@ class StaffAgentDraftTests(unittest.TestCase):
         })
         self.assertEqual(mixed.status_code, 200, mixed.text)
         mixed_reply = mixed.json()["reply"]
-        self.assertIn("不能在对话里", mixed_reply)
-        self.assertIn("日历", mixed_reply)
-        self.assertIn("没有预约草稿", mixed_reply)
+        self.assertNotIn("不能在对话里", mixed_reply)
+        self.assertNotIn("没有预约草稿", mixed_reply)
+        self.assertIn("没有生成预约卡片", mixed_reply)
         self.assertIn("草稿在下方", mixed_reply)
         self.assertNotIn("都准备好了", mixed_reply)
         self.assertEqual(len(self._pending(mixed.json(), "grooming")), 1)
         self.assertEqual(self._pending(mixed.json(), "appointment"), [])
+
+    def _appointment_count(self):
+        db = SessionLocal()
+        try:
+            return db.query(Appointment).count()
+        finally:
+            db.close()
+
+    def test_unlocked_turn_does_not_book(self):
+        before = self._appointment_count()
+        asked = self.client.post(
+            "/api/staff-miniapp/agent/messages",
+            json={"text": "预约今天下午6点洗澡"},
+            headers=self.doctor,
+        )
+        self.assertEqual(asked.status_code, 200, asked.text)
+        body = asked.json()
+        self.assertFalse(body["locked"])
+        self.assertFalse(body["wrote"])
+        self.assertEqual(self._pending(body, "appointment"), [])
+        self.assertEqual(self._appointment_count(), before)
+        locked = self._lock(self.customer_id, self.single_id)
+        self.assertEqual(locked.status_code, 200, locked.text)
+        state = self.client.get("/api/staff-miniapp/agent", headers=self.doctor)
+        self.assertEqual(self._pending(state.json(), "appointment"), [])
+        self.assertEqual(self._appointment_count(), before)
+
+    def test_chat_appointment_confirms_through_calendar_path(self):
+        self._lock(self.customer_id, self.single_id)
+        before_count = self._appointment_count()
+        db = SessionLocal()
+        try:
+            before = _counts(db)
+        finally:
+            db.close()
+        drafted = self._draft("预约今天下午6点洗澡", {
+            "reply": "这一期不能在对话里新建预约，请到日历里开。没有预约草稿。",
+            "drafts": [],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        reply = drafted.json()["reply"]
+        self.assertNotIn("不能在对话里", reply)
+        self.assertNotIn("没有预约草稿", reply)
+        self.assertIn("草稿在下方", reply)
+        self.assertIn("对话里回复确认不会保存", reply)
+        cards = self._pending(drafted.json(), "appointment")
+        self.assertEqual(len(cards), 1)
+        fields = cards[0]["proposal"]["fields"]
+        self.assertEqual(fields["appointment_date"], TODAY)
+        self.assertEqual(fields["appointment_time"], "18:00")
+        self.assertEqual(fields["service_name"], "猫洗护")
+        self.assertEqual(fields["category"], "washcare")
+        self.assertEqual(fields["store_label"], "横岗店")
+        self.assertEqual(fields["customer_name"], "横岗客户")
+        self.assertEqual(fields["pet_name"], "小白")
+        self.assertIn("不生成收费单", cards[0]["proposal"]["effect"])
+        self.assertIn("不扣库存", cards[0]["proposal"]["effect"])
+        self.assertNotIn("美容单", cards[0]["proposal"]["title"])
+        self.assertEqual(self._appointment_count(), before_count)
+
+        word = self.client.post(
+            "/api/staff-miniapp/agent/messages", json={"text": "确认"}, headers=self.doctor,
+        )
+        self.assertEqual(word.status_code, 200, word.text)
+        self.assertFalse(word.json()["wrote"])
+        self.assertEqual(len(self._pending(word.json(), "appointment")), 1)
+        self.assertEqual(self._appointment_count(), before_count)
+
+        body = {"fields": fields, "items": []}
+        preview = self._preview(cards[0]["id"], body)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertFalse(preview.json()["creates_invoice"])
+        self.assertIn("不扣库存", preview.json()["effect"])
+        self.assertEqual(self._appointment_count(), before_count)
+
+        saved = self._confirm(cards[0]["id"], body)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertTrue(saved.json()["wrote"])
+        self.assertFalse(saved.json()["creates_invoice"])
+        appointment_id = saved.json()["appointment_id"]
+        db = SessionLocal()
+        try:
+            row = db.get(Appointment, appointment_id)
+            self.assertEqual(row.service_name, "猫洗护")
+            self.assertEqual(row.category, "washcare")
+            self.assertEqual(row.appointment_date, TODAY)
+            self.assertEqual(row.appointment_time, "18:00")
+            self.assertEqual(row.store, "大风动物医院（横岗店）")
+            self.assertEqual(row.customer_id, self.customer_id)
+            self.assertEqual(row.pet_id, self.single_id)
+            self.assertEqual(row.source, "staff_miniapp")
+            self.assertEqual(row.status, "confirmed")
+            self.assertEqual(_counts(db), before)
+            self.assertEqual(db.query(Appointment).count(), before_count + 1)
+            self.assertTrue(db.query(AuditLog).filter(
+                AuditLog.action == "staff_miniapp_appointment_create",
+            ).count() >= 1)
+        finally:
+            db.close()
+
+        duplicate = self._draft("预约今天下午6点洗澡", {
+            "reply": "预约草稿已整理。",
+            "drafts": [{
+                "kind": "appointment",
+                "appointment_date": "今天",
+                "appointment_time": "下午6点",
+                "service": "洗澡",
+            }],
+        })
+        self.assertEqual(duplicate.status_code, 200, duplicate.text)
+        dup_cards = self._pending(duplicate.json(), "appointment")
+        self.assertEqual(len(dup_cards), 1)
+        blocked = self._confirm(dup_cards[0]["id"], {"fields": dup_cards[0]["proposal"]["fields"]})
+        self.assertEqual(blocked.status_code, 400, blocked.text)
+        self.assertIn("时间冲突", blocked.json()["detail"])
+        self.assertIn("已有预约", blocked.json()["detail"])
+        self.assertEqual(self._appointment_count(), before_count + 1)
+        self.assertEqual(len(self._pending(
+            self.client.get("/api/staff-miniapp/agent", headers=self.doctor).json(),
+            "appointment",
+        )), 1)
+        dismissed = self.client.post(
+            f"/api/staff-miniapp/agent/proposals/{dup_cards[0]['id']}/dismiss",
+            json={}, headers=self.doctor,
+        )
+        self.assertEqual(dismissed.status_code, 200, dismissed.text)
+        self.assertFalse(dismissed.json()["wrote"])
+        self.assertEqual(self._pending(dismissed.json(), "appointment"), [])
+        self.assertEqual(self._appointment_count(), before_count + 1)
+
+        db = SessionLocal()
+        try:
+            for clock in ("18:00", "18:40", "19:20", "20:00"):
+                db.add(Appointment(
+                    category="outpatient", status="confirmed", service_name="体检",
+                    customer_name="容量占位", phone="13900003333", pet_name="占位",
+                    pet_gender="unknown", store="大风动物医院（横岗店）",
+                    appointment_date=TODAY, appointment_time=clock, duration_minutes=30,
+                    source="admin",
+                ))
+            db.commit()
+            seeded = db.query(Appointment).count()
+        finally:
+            db.close()
+        full = self._draft("预约今天晚上六点半体检", {
+            "reply": "体检预约草稿已整理。",
+            "drafts": [{
+                "kind": "appointment",
+                "appointment_date": TODAY,
+                "appointment_time": "18:30",
+                "service": "体检",
+            }],
+        })
+        self.assertEqual(full.status_code, 200, full.text)
+        full_cards = self._pending(full.json(), "appointment")
+        self.assertEqual(len(full_cards), 1)
+        self.assertEqual(full_cards[0]["proposal"]["fields"]["service_name"], "体检")
+        self.assertEqual(full_cards[0]["proposal"]["fields"]["appointment_time"], "18:30")
+        rejected = self._confirm(full_cards[0]["id"], {"fields": full_cards[0]["proposal"]["fields"]})
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertIn("容量已满", rejected.json()["detail"])
+        self.assertEqual(self._appointment_count(), seeded)
+        self.client.post(
+            f"/api/staff-miniapp/agent/proposals/{full_cards[0]['id']}/dismiss",
+            json={}, headers=self.doctor,
+        )
+        self.assertEqual(self._appointment_count(), seeded)
+
+        missed = self._draft("预约今天一个不存在的皇家护理", {
+            "reply": "预约草稿已整理，请在下方确认。",
+            "drafts": [{"kind": "appointment", "appointment_date": "今天", "appointment_time": "16:00", "service": "皇家护理"}],
+        })
+        self.assertEqual(missed.status_code, 200, missed.text)
+        missed_reply = missed.json()["reply"]
+        self._assert_reply_hides_missing_card(missed_reply)
+        self.assertIn("皇家护理", missed_reply)
+        self.assertIn("没有生成预约卡片", missed_reply)
+        self.assertIn("没有生成待确认卡片", missed_reply)
+        self.assertEqual(self._pending(missed.json(), "appointment"), [])
+        self.assertEqual(self._appointment_count(), seeded)
+
+        from datetime import datetime as _dt, timedelta as _td
+        tomorrow = (_dt.strptime(TODAY, "%Y-%m-%d").date() + _td(days=1)).isoformat()
+        both = self._draft("预约明天上午10点体检，另外开一张基础洗澡的美容单", {
+            "reply": "预约和美容单都整理好了。",
+            "drafts": [
+                {
+                    "kind": "appointment",
+                    "appointment_date": "明天",
+                    "appointment_time": "上午10点",
+                    "service": "体检",
+                },
+                {"kind": "grooming", "groomer_name": "横岗美容", "items": [{"name": "基础洗澡", "quantity": 1}]},
+            ],
+        })
+        self.assertEqual(both.status_code, 200, both.text)
+        self.assertEqual(len(self._pending(both.json(), "appointment")), 1)
+        self.assertEqual(len(self._pending(both.json(), "grooming")), 1)
+        appt_card = self._pending(both.json(), "appointment")[0]
+        self.assertEqual(appt_card["proposal"]["fields"]["appointment_date"], tomorrow)
+        self.assertEqual(appt_card["proposal"]["fields"]["appointment_time"], "10:00")
+        self.assertEqual(appt_card["proposal"]["fields"]["service_name"], "体检")
+        booked = self._confirm(appt_card["id"], {"fields": appt_card["proposal"]["fields"]})
+        self.assertEqual(booked.status_code, 200, booked.text)
+        db = SessionLocal()
+        try:
+            row = db.get(Appointment, booked.json()["appointment_id"])
+            self.assertEqual(row.category, "outpatient")
+            self.assertEqual(row.service_name, "体检")
+            self.assertEqual(row.appointment_date, tomorrow)
+            self.assertEqual(row.appointment_time, "10:00")
+            self.assertEqual(_counts(db), before)
+            self.assertEqual(len(self._pending(
+                self.client.get("/api/staff-miniapp/agent", headers=self.doctor).json(),
+                "grooming",
+            )), 1)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":
