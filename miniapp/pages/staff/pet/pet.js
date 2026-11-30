@@ -1,8 +1,12 @@
 const { staffGet, staffPost } = require("../../../utils/api");
+const { preferLabel } = require("../../../utils/staff-text");
 const app = getApp();
 
-const visitLabels = { outpatient: "门诊", followup: "复诊", postop: "术后", vaccine: "疫苗", surgery_consult: "手术", other: "其他" };
-const wormLabels = { external: "体外驱虫", internal: "体内驱虫", combo: "内外同驱" };
+const visitLabels = {
+  outpatient: "门诊", followup: "复诊", postop: "术后", vaccine: "疫苗",
+  surgery_consult: "术前面诊", surgery: "手术", beauty: "美容", other: "其他"
+};
+const wormLabels = { external: "体外驱虫", internal: "体内驱虫", combo: "内外同驱", both: "体内外同驱" };
 
 Page({
   data: { id: 0, loading: true, opening: 0, error: "", activeTab: "visits", canConsultation: false, canAgent: false, pet: {}, customer: {}, summary: {}, visits: [], prescriptions: [], reports: [], vaccinations: [], dewormings: [], groomings: [], invoices: [], packageNotices: [] },
@@ -13,8 +17,8 @@ Page({
     this.setData({ loading: true, error: "" });
     try {
       const result = await staffGet("/api/staff-miniapp/pets/" + this.data.id);
-      const visits = (result.visits || []).map(x => Object.assign({}, x, { type_label: visitLabels[x.type] || x.type }));
-      const dewormings = (result.dewormings || []).map(x => Object.assign({}, x, { type_label: wormLabels[x.type] || "驱虫" }));
+      const visits = (result.visits || []).map(x => Object.assign({}, x, { type_label: preferLabel(x.type_label, x.type, visitLabels, "未标明") }));
+      const dewormings = (result.dewormings || []).map(x => Object.assign({}, x, { type_label: preferLabel(x.type_label, x.type, wormLabels, "驱虫") }));
       this.setData({ canConsultation: !!(result.permissions && result.permissions.consultation), canAgent: !!(result.permissions && result.permissions.agent), pet: result.pet || {}, customer: result.customer || {}, summary: result.summary || {}, visits, prescriptions: result.prescriptions || [], reports: result.reports || [], vaccinations: result.vaccinations || [], dewormings, groomings: result.groomings || [], invoices: result.invoices || [], packageNotices: result.package_notices || [] });
       wx.setNavigationBarTitle({ title: (result.pet && result.pet.name) || "宠物档案" });
     } catch (e) {

@@ -365,6 +365,8 @@ class StaffAgentDraftTests(unittest.TestCase):
         card = self._pending(drafted.json(), "visit_chart")[0]
         self.assertGreaterEqual(len(card["proposal"]["choices"]), 2)
         self.assertFalse(card["proposal"]["create_new"])
+        self.assertEqual(card["proposal"]["fields"]["visit_type"], "门诊")
+        self.assertEqual(card["proposal"]["confirm_label"], "确认写入病历")
         db = SessionLocal()
         try:
             before_main = db.get(Visit, self.main_visit_id).chief_complaint
@@ -411,6 +413,13 @@ class StaffAgentDraftTests(unittest.TestCase):
         new_card = self._pending(created.json(), "visit_chart")[0]
         self.assertTrue(new_card["proposal"]["create_new"])
         self.assertIn("新建", new_card["proposal"]["effect"])
+        self.assertEqual(new_card["proposal"]["fields"]["visit_type"], "门诊")
+        self.assertEqual(
+            next(row["label"] for row in new_card["proposal"]["field_specs"] if row["key"] == "visit_type"),
+            "病历类型",
+        )
+        self.assertEqual(new_card["proposal"]["confirm_label"], "确认新建门诊病历")
+        self.assertNotIn("outpatient", new_card["proposal"]["fields"].values())
         db = SessionLocal()
         try:
             before_closed = db.get(Visit, self.bare_closed_id).chief_complaint
@@ -831,6 +840,10 @@ class StaffAgentDraftTests(unittest.TestCase):
         })
         self.assertEqual(drafted.status_code, 200, drafted.text)
         cards = {kind: self._pending(drafted.json(), kind)[0] for kind in ("grooming", "sales", "vaccine", "deworming")}
+        self.assertEqual(cards["vaccine"]["proposal"]["fields"]["vaccine_type"], "猫三联")
+        self.assertEqual(cards["deworming"]["proposal"]["fields"]["deworm_type"], "体外")
+        self.assertNotIn("combo_3", cards["vaccine"]["proposal"]["fields"].values())
+        self.assertNotIn("external", cards["deworming"]["proposal"]["fields"].values())
         self.assertIn("出库", cards["grooming"]["proposal"]["effect"])
         self.assertIn("未收款", cards["grooming"]["proposal"]["effect"])
         self.assertIn("出库", cards["sales"]["proposal"]["effect"])
@@ -870,8 +883,12 @@ class StaffAgentDraftTests(unittest.TestCase):
             self.assertEqual(sale_invoice.payment_status, "unpaid")
             self.assertIsNone(sale_invoice.visit_id)
             self.assertEqual(db.query(Vaccination).filter(Vaccination.pet_id == self.single_id).count(), before["vaccines"] + 1)
+            saved_vaccine = db.query(Vaccination).filter(Vaccination.pet_id == self.single_id).order_by(Vaccination.id.desc()).first()
+            self.assertEqual(saved_vaccine.vaccine_type, "combo_3")
             self.assertEqual(db.get(InventoryItem, self.vaccine_id).stock_qty, vaccine - 1)
             self.assertEqual(db.query(DewormingRecord).filter(DewormingRecord.pet_id == self.single_id).count(), before["deworm"] + 1)
+            saved_deworm = db.query(DewormingRecord).filter(DewormingRecord.pet_id == self.single_id).order_by(DewormingRecord.id.desc()).first()
+            self.assertEqual(saved_deworm.deworm_type, "external")
             self.assertEqual(db.get(InventoryItem, self.deworm_id).stock_qty, deworm - 2)
             paid = db.query(Invoice).filter(Invoice.payment_status == "paid").count()
             self.assertEqual(paid, 0)
@@ -1273,6 +1290,7 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertEqual(fields["appointment_time"], "18:00")
         self.assertEqual(fields["service_name"], "猫洗护")
         self.assertEqual(fields["category"], "washcare")
+        self.assertEqual(fields["category_label"], "洗护")
         self.assertEqual(fields["store_label"], "横岗店")
         self.assertEqual(fields["customer_name"], "横岗客户")
         self.assertEqual(fields["pet_name"], "小白")
@@ -1679,6 +1697,58 @@ class StaffAgentDraftTests(unittest.TestCase):
         db = SessionLocal()
         try:
             self.assertEqual(_counts(db), before)
+        finally:
+            db.close()
+
+    def test_visit_type_chinese_label_saves_the_matching_code(self):
+        self._lock(self.customer_id, self.single_id)
+        drafted = self._draft("主诉咳嗽，诊断感冒", {
+            "reply": "病历草稿。",
+            "drafts": [{
+                "kind": "visit_chart",
+                "chief_complaint": "咳嗽",
+                "diagnosis": "感冒",
+                "visit_type": "outpatient",
+            }],
+        })
+        self.assertEqual(drafted.status_code, 200, drafted.text)
+        card = self._pending(drafted.json(), "visit_chart")[0]
+        self.assertEqual(card["proposal"]["fields"]["visit_type"], "门诊")
+        self.assertEqual(card["proposal"]["title"], "病历")
+        fields = dict(card["proposal"]["fields"])
+        fields["visit_type"] = "复诊"
+        saved = self._confirm(card["id"], {"fields": fields, "visit_id": self.single_visit_id})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        shown = self._pending(saved.json(), "visit_chart")
+        self.assertEqual(shown, [])
+        confirmed = [
+            row for row in saved.json()["messages"]
+            if row.get("proposal") and row["proposal"]["kind"] == "visit_chart"
+            and row["proposal"]["status"] == "confirmed"
+        ]
+        self.assertTrue(confirmed)
+        self.assertEqual(confirmed[-1]["proposal"]["fields"]["visit_type"], "复诊")
+        db = SessionLocal()
+        try:
+            self.assertEqual(db.get(Visit, self.single_visit_id).visit_type, "followup")
+        finally:
+            db.close()
+
+        again = self._draft("主诉改回咳嗽", {
+            "reply": "再改。",
+            "drafts": [{"kind": "visit_chart", "chief_complaint": "咳嗽", "visit_type": "手术咨询"}],
+        })
+        card = self._pending(again.json(), "visit_chart")[0]
+        self.assertEqual(card["proposal"]["fields"]["visit_type"], "术前面诊")
+        fields = dict(card["proposal"]["fields"])
+        fields["visit_type"] = "未标明"
+        restored = self._confirm(card["id"], {"fields": fields, "visit_id": self.single_visit_id})
+        self.assertEqual(restored.status_code, 200, restored.text)
+        db = SessionLocal()
+        try:
+            row = db.get(Visit, self.single_visit_id)
+            self.assertEqual(row.visit_type, "outpatient")
+            self.assertEqual(row.chief_complaint, "咳嗽")
         finally:
             db.close()
 
