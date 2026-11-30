@@ -75,6 +75,22 @@ _CONFIRM_ONLY = re.compile(
     r"^(确认|是的?|对的?|好的?|可以|行|ok|okay|yes|确定|同意)[。.!！\s]*$",
     re.IGNORECASE,
 )
+_CONFIRM_SUFFIX = "草稿在下方。请核对客户、宠物、项目、数量和价格，点页面上的确认才会写入。对话里回复确认不会保存。"
+_NO_CARD = "这次没有生成待确认卡片，没有任何单据被写入。"
+_BOOKING_LINE = "这一期不能在对话里新建预约或订时间段，请到日历里开。对话里没有预约草稿。"
+_GROOMING_MISS = "没能生成美容草稿。请说出当前门店在售的服务名称，系统不会编造项目。"
+_BOOKING_TEXT = re.compile(r"预约|(?<![大])(?:约|订|排).{0,4}(?:时间|时段)")
+_APPOINTMENT_CLAIM = re.compile(r"预约.{0,24}(?:草稿|已整理|已准备|准备好|在下方|卡片)|(?:草稿|卡片).{0,12}预约")
+_CARD_CLAIM = re.compile(
+    r"草稿已|草稿已经|整理好|已整理|已经整理|已准备|已经准备|准备好|"
+    r"在下方|下方的|待确认|补充(?:服务)?项目|补充美容|填写(?:服务)?项目|填写美容|"
+    r"请核对|点确认|确认才会"
+)
+_GROOMING_REQUEST = re.compile(r"洗澡|美容单|开美容|做美容|洗护")
+_GROOMING_CLAIM = re.compile(
+    r"(?:美容|洗澡|洗护).{0,20}(?:草稿|整理|准备|补充|卡片)|"
+    r"(?:草稿|补充|填写).{0,16}(?:美容|洗澡|洗护|美容师)"
+)
 _NEW_VISIT = re.compile(r"新建(?:一份)?(?:门诊)?(?:病历|病例)|新开(?:一份)?(?:病历|病例)|另开一份|再开一份")
 _FILLER = {
     "尾号", "电话", "手机", "手机号", "号码", "宠物", "名字", "名叫", "客户", "帮我",
@@ -97,6 +113,8 @@ STAFF_AGENT_SYSTEM = """你是宠物医院员工小程序里的对话助手。�
 7. 病历要分开填主诉、体格检查、诊断、治疗计划、备注。没说到的栏目留空字符串。员工明确说新建病历时，visit_chart 里 create_new 设为 true。
 8. reply 用简短中文，不要写客户电话、住址或证件号，不要使用 Markdown。
 9. 只输出一个 JSON 对象。
+10. 新建预约、订时间段这一期不能在对话里办理。reply 直接请员工到日历开，不要说预约草稿已准备，drafts 里不要放 appointment。
+11. 美容、洗澡、商品、疫苗、驱虫的名称必须来自 catalog_names，对不上就不要输出该 kind。reply 说明没能生成草稿，请员工改说店内真实项目。不要说草稿已整理，也不要让员工到下方卡片里补项目。
 
 JSON：
 {"reply":"","drafts":[]}
@@ -952,6 +970,94 @@ def _history_for_model(rows: list[StaffAgentMessage]) -> list[dict[str, str]]:
     return history
 
 
+def _append_unique(reply: str, line: str) -> str:
+    text = (line or "").strip()
+    if not text or text in (reply or ""):
+        return reply or ""
+    return f"{reply}\n{text}".strip() if reply else text
+
+
+def _asks_for_booking(staff_text: str, drafts: list[dict], model_reply: str) -> bool:
+    for row in drafts:
+        if isinstance(row, dict) and str(row.get("kind") or "").strip() == "appointment":
+            return True
+    if _BOOKING_TEXT.search(staff_text or ""):
+        return True
+    return bool(_APPOINTMENT_CLAIM.search(model_reply or ""))
+
+
+def _drop_appointment_claims(text: str) -> str:
+    parts = re.split(r"(?<=[。！？\n])", text or "")
+    kept = [part for part in parts if part and not _APPOINTMENT_CLAIM.search(part)]
+    return "".join(kept).strip()
+
+
+def settle_turn_reply(
+    model_reply: str,
+    proposals: list[dict],
+    warnings: list[str],
+    *,
+    staff_text: str,
+    drafts: list[dict],
+    grooming_unmatched: bool,
+    allow_grooming_claim: bool = False,
+) -> str:
+    """没有真正落卡的草稿，不能对员工说卡片已经备好。
+
+    预约仍延期到日历。美容项目对不上目录时，要说明没生成草稿，并请对方使用店内真实名称。
+    """
+    raw_reply = model_reply or ""
+    booking = _asks_for_booking(staff_text, drafts, raw_reply)
+    has_grooming = any(row.get("kind") == "grooming" for row in proposals)
+    claimed = bool(_CARD_CLAIM.search(raw_reply))
+    if has_grooming:
+        grooming_unmatched = False
+    elif grooming_unmatched or (
+        allow_grooming_claim and (
+            _GROOMING_CLAIM.search(raw_reply) or (_GROOMING_REQUEST.search(staff_text or "") and claimed)
+        )
+    ):
+        grooming_unmatched = True
+    if proposals:
+        reply = _drop_appointment_claims(_plain(raw_reply, 2000))
+        if not reply:
+            reply = "草稿已整理，请在页面上核对后再确认。"
+        if booking:
+            reply = _append_unique(reply, _BOOKING_LINE)
+        if grooming_unmatched:
+            reply = _append_unique(reply, _GROOMING_MISS)
+        for warning in warnings:
+            if booking and warning == _DEFERRED["appointment"]:
+                continue
+            reply = _append_unique(reply, warning)
+        return _append_unique(reply, _CONFIRM_SUFFIX)
+
+    lines: list[str] = []
+    if booking:
+        lines.append(_BOOKING_LINE)
+    if grooming_unmatched:
+        lines.append(_GROOMING_MISS)
+    for warning in warnings:
+        if not warning:
+            continue
+        if booking and warning == _DEFERRED["appointment"]:
+            continue
+        if any(warning in line or line in warning for line in lines):
+            continue
+        lines.append(warning)
+    if booking or grooming_unmatched or claimed:
+        lines.append(_NO_CARD)
+    honest = "" if claimed else _plain(raw_reply, 2000)
+    if honest:
+        reply = honest
+        for line in lines:
+            reply = _append_unique(reply, line)
+        return reply
+    if lines:
+        return "\n".join(lines)
+    return _NO_CARD
+
+
 def _normalize_drafts(data: dict) -> list[dict]:
     drafts = data.get("drafts")
     if not isinstance(drafts, list):
@@ -1008,10 +1114,11 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
     )
     if data is None:
         raise AgentDraftError(f"{error or '模型没有生成可用草稿'}。没有任何单据被写入。", 502)
-    reply = _plain(data.get("reply"), 2000) or "草稿已整理，请在页面上核对后再确认。"
+    drafts = _normalize_drafts(data)
     proposals = []
     warnings: list[str] = []
-    for raw in _normalize_drafts(data):
+    grooming_dropped = False
+    for raw in drafts:
         kind = str(raw.get("kind") or "").strip()
         if kind in _DEFERRED:
             warnings.append(_DEFERRED[kind])
@@ -1024,13 +1131,18 @@ async def draft_turn(db: Session, ctx: TurnContext, history: list[StaffAgentMess
         warnings.extend(extra)
         if proposal:
             proposals.append(proposal)
-    for warning in warnings:
-        if warning and warning not in reply:
-            reply = f"{reply}\n{warning}".strip()
-    if proposals:
-        suffix = "草稿在下方。请核对客户、宠物、项目、数量和价格，点页面上的确认才会写入。对话里回复确认不会保存。"
-        if suffix not in reply:
-            reply = f"{reply}\n{suffix}".strip()
+        elif kind == "grooming" and ctx.pet is not None:
+            grooming_dropped = True
+    grooming_unmatched = grooming_dropped and not any(row.get("kind") == "grooming" for row in proposals)
+    reply = settle_turn_reply(
+        str(data.get("reply") or ""),
+        proposals,
+        warnings,
+        staff_text=ctx.doctor_text or "",
+        drafts=drafts,
+        grooming_unmatched=grooming_unmatched,
+        allow_grooming_claim=ctx.pet is not None,
+    )
     return {"reply": reply, "proposals": proposals}
 
 
@@ -1059,6 +1171,34 @@ def ensure_session(db: Session, username: str) -> StaffAgentSession:
     db.commit()
     db.refresh(row)
     return row
+
+
+def clear_conversation(db: Session, username: str) -> StaffAgentSession:
+    """结束当前员工名下的开放对话，再开一段空白会话。
+
+    旧消息留在已关闭的会话上备查，不删行。待确认草稿改为放弃，不写入正式单据。
+    同一账号若意外留有多段 open，一并关闭，避免清空后又露出旧线程。其他员工不动。
+    没有开放会话时仍返回一段空的新会话。
+    """
+    owner = (username or "")[:80]
+    rows = db.query(StaffAgentSession).filter(
+        StaffAgentSession.created_by == owner,
+        StaffAgentSession.status == "open",
+    ).all()
+    for row in rows:
+        dismiss_pending(db, row)
+        row.customer_id = None
+        row.pet_id = None
+        row.visit_id = None
+        row.locked_customer_id = None
+        row.locked_pet_id = None
+        row.locked_at = None
+        row.locked_by = ""
+        row.status = "closed"
+        _touch(row)
+    if rows:
+        db.commit()
+    return ensure_session(db, owner)
 
 
 def _add_message(db, session, *, role, content, proposal_kind="", proposal_status="", proposal=None) -> StaffAgentMessage:

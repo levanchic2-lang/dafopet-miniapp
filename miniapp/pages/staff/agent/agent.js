@@ -160,6 +160,33 @@ Page({
     } finally { this.setData({ busy: false }); }
   },
 
+  clearConversation() {
+    if (this.data.busy || this.data.recording) return;
+    wx.showModal({
+      title: "清空对话",
+      content: "将结束当前对话并开始一段空白对话。已经写入的病历和单据不会删除，旧消息会留在后台备查。",
+      confirmText: "清空",
+      cancelText: "取消",
+      success: (res) => {
+        if (!res.confirm) return;
+        this.applyClear();
+      }
+    });
+  },
+
+  async applyClear() {
+    this.data.customerId = 0;
+    this.data.petId = 0;
+    this.data.visitId = 0;
+    this.setData({ busy: true, error: "", customerId: 0, petId: 0, visitId: 0, draftText: "" });
+    try {
+      const result = await staffPost("/api/staff-miniapp/agent/clear", {});
+      this.applyState(result);
+    } catch (err) {
+      this.setData({ error: (err && err.detail) || "没能清空对话" });
+    } finally { this.setData({ busy: false }); }
+  },
+
   onDraft(e) { this.setData({ draftText: e.detail.value || "" }); },
 
   onField(e) {

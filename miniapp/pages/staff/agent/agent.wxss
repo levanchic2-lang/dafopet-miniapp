@@ -14,6 +14,9 @@
 .lock-button::after,.send-button::after,.confirm-button::after,.voice-button::after,.dismiss-button::after{border:0}
 .lock-button[disabled],.send-button[disabled],.confirm-button[disabled],.voice-button[disabled]{background:#b6b6b1;color:#eee}
 .locked-note,.confirmed-note{margin-top:16rpx;padding:18rpx;border-left:5rpx solid #1d4d3a;background:#edf4f0;color:#355849;font-size:20rpx;line-height:1.6}
+.clear-thread{display:block;width:100%;box-sizing:border-box;height:76rpx;margin:0 0 8rpx;padding:0;border:1rpx solid #171717;border-radius:0;background:#fff;color:#171717;font-size:22rpx;line-height:76rpx}
+.clear-thread::after{border:0}
+.clear-thread[disabled]{color:#b6b6b1;border-color:#d8d8d4}
 .thread{margin-top:28rpx}
 .bubble{margin-bottom:16rpx;padding:20rpx 22rpx;background:#fff;border:1rpx solid #d8d8d4;font-size:23rpx;line-height:1.65;white-space:pre-wrap}
 .bubble.user{background:#171717;color:#fff;border-color:#171717}
