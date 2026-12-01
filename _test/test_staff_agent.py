@@ -3,6 +3,7 @@
 import os
 import sys
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -36,7 +37,9 @@ from app.models import (
     InvoiceItem, NarcoticsLedger, Payment, Pet, Prescription, PrescriptionItem, SalesOrder, Staff,
     StaffAgentMessage, StaffAgentSession, UnifiedOrderBatch, Vaccination, Visit,
 )
-from app.services.staff_agent import controlled_drug_match, is_confirmation_only
+from app.services.staff_agent import (
+    _plain, confirmed_summary, controlled_drug_match, is_confirmation_only, ready_chat_line,
+)
 from app.time_utils import beijing_today
 
 
@@ -2626,6 +2629,221 @@ class StaffAgentDraftTests(unittest.TestCase):
         self.assertIn("wx.showModal", script)
         self.assertIn("确认写入", script)
         self.assertNotIn("onField", script)
+        self.assertIn("contentLines", page)
+        self.assertIn("bubble-line", page)
+        self.assertNotIn("{{item.content || item.proposal.summary}}", page)
+
+    def test_ready_chat_line_breaks_each_item(self):
+        """多项各占一行，名称数量单价留在同一行；说明空一行后另起一段。"""
+        two = ready_chat_line("exam", {
+            "items": [
+                {"name": "AI-六分类血常规", "quantity": 1, "unit": "个", "unit_price": 100},
+                {"name": "SMT-生化30项检查", "quantity": 1, "unit": "个", "unit_price": 420},
+            ],
+            "choices": [{"id": 3}, {"id": 1}],
+        })
+        self.assertEqual(two, "\n".join([
+            "AI-六分类血常规，数量 1个，单价 100",
+            "SMT-生化30项检查，数量 1个，单价 420",
+            "",
+            "点确认后写入检查单，不自动收款，不上传报告。",
+            "有多份未结束病历（#3、#1），回复病历号后再点确认。",
+        ]))
+        self.assertEqual(_plain(two, 4000), two)
+        self.assertNotIn("；", two)
+        item_block, note_block = two.split("\n\n")
+        self.assertEqual(item_block.split("\n"), [
+            "AI-六分类血常规，数量 1个，单价 100",
+            "SMT-生化30项检查，数量 1个，单价 420",
+        ])
+        self.assertEqual(note_block.split("\n"), [
+            "点确认后写入检查单，不自动收款，不上传报告。",
+            "有多份未结束病历（#3、#1），回复病历号后再点确认。",
+        ])
+
+        single = ready_chat_line("exam", {
+            "items": [{"name": "血常规", "quantity": 1, "unit": "次", "unit_price": 80}],
+            "visit_id": 7,
+        })
+        self.assertEqual(single, "\n".join([
+            "血常规，数量 1次，单价 80",
+            "",
+            "点确认后写入检查单，不自动收款，不上传报告。",
+            "挂到病历 #7。",
+        ]))
+        self.assertEqual(single.count("\n\n"), 1)
+        self.assertNotIn("\n", single.split("\n\n")[0])
+        self.assertIn("数量 1次，单价 80", single.split("\n")[0])
+
+        bare = ready_chat_line("vaccine", {
+            "fields": {"item_name": "猫三联", "quantity": 1, "unit_price": 90},
+        })
+        self.assertEqual(bare, "猫三联，数量 1，单价 90\n\n点确认后开疫苗，不自动收款。")
+        self.assertEqual(bare.count("\n\n"), 1)
+
+        deworm = ready_chat_line("deworming", {
+            "fields": {"item_name": "体外驱虫", "quantity": 1, "unit_price": 40, "weight_kg": "4.2"},
+        })
+        self.assertEqual(
+            deworm.split("\n\n")[0],
+            "体外驱虫，数量 1，单价 40，体重 4.2 公斤",
+        )
+        self.assertNotIn("\n", deworm.split("\n\n")[0])
+
+        chart = ready_chat_line("visit_chart", {
+            "fields": {"chief_complaint": "咳嗽\n两天", "diagnosis": "感冒"},
+            "visit_id": 5,
+        })
+        self.assertEqual(chart, "\n".join([
+            "主诉咳嗽 两天",
+            "诊断感冒",
+            "",
+            "点确认后写入病历，不收款。",
+            "挂到病历 #5。",
+        ]))
+
+        drugs = ready_chat_line("prescription", {
+            "items": [
+                {
+                    "drug_name": "阿莫西林", "route": "口服", "dose_amount": 1, "dose_unit": "片",
+                    "times_per_day": 2, "duration_days": "3", "quantity_num": 6, "quantity_unit": "片",
+                },
+                {
+                    "drug_name": "益生菌", "route": "口服", "dose_amount": 1, "dose_unit": "包",
+                    "times_per_day": 1, "duration_days": "5", "quantity_num": 5, "quantity_unit": "包",
+                },
+            ],
+            "visit_id": 8,
+        })
+        drug_lines = drugs.split("\n\n")[0].split("\n")
+        self.assertEqual(drug_lines, [
+            "阿莫西林，口服，一次1片，一天2次，3天，共6片",
+            "益生菌，口服，一次1包，一天1次，5天，共5包",
+        ])
+        self.assertIn("点确认后只存处方草稿，不扣库存、不收费、不发药。", drugs)
+
+        mixed = ready_chat_line("grooming", {
+            "items": [
+                {"name": "基础洗澡", "quantity": 1, "unit": "次", "unit_price": 80},
+                {"name": "美容喷雾", "quantity": 1, "unit": "瓶", "unit_price": 20},
+            ],
+            "visit_id": 9,
+        })
+        self.assertEqual(mixed.split("\n\n")[0].split("\n"), [
+            "基础洗澡，数量 1次，单价 80",
+            "美容喷雾，数量 1瓶，单价 20",
+        ])
+        self.assertIn("点确认后开美容单，不自动收款。", mixed)
+        self.assertIn("挂到病历 #9。", mixed.split("\n\n")[1])
+
+        anesthesia = ready_chat_line("anesthesia_order", {
+            "items": [
+                {"drug_name": "丙泊酚", "total_qty": 1, "total_unit": "支", "unit_price": 20},
+                {"drug_name": "异氟烷", "total_qty": 2, "total_unit": "瓶", "unit_price": 30},
+            ],
+        })
+        self.assertEqual(anesthesia.split("\n\n")[0].split("\n"), [
+            "丙泊酚，数量 1支，单价 20",
+            "异氟烷，数量 2瓶，单价 30",
+        ])
+        self.assertIn("点确认后开麻醉单，不扣库存、不发药。", anesthesia)
+
+        goods = ready_chat_line("sales", {
+            "items": [
+                {"name": "猫罐头", "quantity": 2, "unit": "罐", "unit_price": 15},
+                {"name": "生理盐水", "quantity": 1, "unit": "ml", "unit_price": 10},
+            ],
+        })
+        self.assertEqual(goods.split("\n\n")[0].split("\n"), [
+            "猫罐头，数量 2罐，单价 15",
+            "生理盐水，数量 1ml，单价 10",
+        ])
+        self.assertEqual(goods.split("\n\n")[1], "点确认后开商品单，不自动收款。")
+
+        booked = ready_chat_line("appointment", {
+            "fields": {
+                "service_name": "基础洗澡",
+                "appointment_date": "2026-12-02",
+                "appointment_time": "14:00",
+                "store_label": "横岗店",
+            },
+        })
+        self.assertEqual(
+            booked,
+            "基础洗澡，2026-12-02 14:00，横岗店\n\n点确认后写入日历，不开单、不收款、不扣库存。",
+        )
+        self.assertNotIn("\n", booked.split("\n\n")[0])
+
+        self.assertEqual(confirmed_summary("exam", {"items": [{"name": "血常规"}]}), "已开：血常规")
+        self.assertEqual(
+            confirmed_summary("exam", {"items": [{"name": "血常规"}, {"name": "生化"}]}),
+            "已开：血常规、生化",
+        )
+        self.assertNotIn("\n", confirmed_summary("exam", {"items": [{"name": "血常规"}, {"name": "生化"}]}))
+
+    def test_miniapp_bubble_splits_newlines_into_blocks(self):
+        page = (ROOT / "miniapp/pages/staff/agent/agent.wxml").read_text(encoding="utf-8")
+        style = (ROOT / "miniapp/pages/staff/agent/agent.wxss").read_text(encoding="utf-8")
+        script = (ROOT / "miniapp/pages/staff/agent/agent.js").read_text(encoding="utf-8")
+        self.assertEqual(page.count("item.contentLines"), 2)
+        self.assertIn("bubble-line", style)
+        self.assertIn("is-blank", style)
+        self.assertIn("visibleText", script)
+        self.assertIn("wx.showModal", script)
+        text = ready_chat_line("exam", {
+            "items": [
+                {"name": "AI-六分类血常规", "quantity": 1, "unit": "个", "unit_price": 100},
+                {"name": "SMT-生化30项检查", "quantity": 1, "unit": "个", "unit_price": 420},
+            ],
+            "choices": [{"id": 3}, {"id": 1}],
+        })
+        single = ready_chat_line("exam", {
+            "items": [{"name": "血常规", "quantity": 1, "unit": "次", "unit_price": 80}],
+        })
+        node = r"""
+const { bubbleLines, visibleText } = require("./miniapp/pages/staff/agent/lines.js");
+let raw = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", function (chunk) { raw += chunk; });
+process.stdin.on("end", function () {
+  const payload = JSON.parse(raw);
+  const pending = visibleText({
+    content: payload.dense,
+    proposal: { status: "pending", summary: payload.two }
+  });
+  const plain = visibleText({ content: payload.single, proposal: null });
+  process.stdout.write(JSON.stringify({
+    pending: pending,
+    two: bubbleLines(pending),
+    one: bubbleLines(plain)
+  }));
+});
+"""
+        ran = subprocess.run(
+            ["node", "-e", node],
+            input=json.dumps({
+                "two": text,
+                "single": single,
+                "dense": "AI-六分类血常规，数量 1个，单价 100；SMT-生化30项检查，数量 1个，单价 420。点确认后写入检查单。",
+            }, ensure_ascii=False),
+            text=True, capture_output=True, cwd=ROOT, check=False,
+        )
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        shown = json.loads(ran.stdout)
+        self.assertEqual(shown["pending"], text)
+        self.assertEqual([row["blank"] for row in shown["two"]], [False, False, True, False, False])
+        self.assertEqual(
+            [row["text"] for row in shown["two"] if not row["blank"]],
+            [
+                "AI-六分类血常规，数量 1个，单价 100",
+                "SMT-生化30项检查，数量 1个，单价 420",
+                "点确认后写入检查单，不自动收款，不上传报告。",
+                "有多份未结束病历（#3、#1），回复病历号后再点确认。",
+            ],
+        )
+        self.assertEqual([row["blank"] for row in shown["one"]], [False, True, False])
+        self.assertEqual(shown["one"][0]["text"], "血常规，数量 1次，单价 80")
+        self.assertNotIn("\n", shown["one"][0]["text"])
 
 
 if __name__ == "__main__":

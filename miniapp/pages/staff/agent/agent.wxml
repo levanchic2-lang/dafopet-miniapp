@@ -55,7 +55,9 @@
 
         <view wx:elif="{{item.proposal && item.proposal.status === 'pending'}}" class="bubble ready-bubble">
           <view class="bubble-meta">助手 · {{item.created_at}}</view>
-          <text>{{item.content || item.proposal.summary}}</text>
+          <view class="bubble-copy">
+            <view wx:for="{{item.contentLines}}" wx:for-item="line" wx:key="id" class="bubble-line {{line.blank ? 'is-blank' : ''}}">{{line.text}}</view>
+          </view>
           <view class="ready-actions">
             <button class="ready-confirm" data-index="{{messageIndex}}" bindtap="confirmProposal" disabled="{{busy}}">确认</button>
             <button class="ready-dismiss" data-index="{{messageIndex}}" bindtap="dismissProposal" disabled="{{busy}}">不采用</button>
@@ -64,7 +66,9 @@
 
         <view wx:elif="{{item.content}}" class="bubble {{item.role === 'user' ? 'user' : ''}}">
           <view class="bubble-meta">{{item.role === 'user' ? '我' : '助手'}} · {{item.created_at}}</view>
-          <text>{{item.content}}</text>
+          <view class="bubble-copy">
+            <view wx:for="{{item.contentLines}}" wx:for-item="line" wx:key="id" class="bubble-line {{line.blank ? 'is-blank' : ''}}">{{line.text}}</view>
+          </view>
         </view>
       </block>
       <view wx:if="{{!messages.length}}" class="staff-empty">直接说要找的客户，或锁定之后说要办的病历、处方、检查、麻醉、美容、商品、疫苗、驱虫、预约。能办的会在对话里写明，点确认才写入。要改数量或单价，直接说。</view>

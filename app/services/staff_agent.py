@@ -2,7 +2,7 @@
 
 先按电话、尾号、宠物名等检索并请人点选锁定，锁定后同一段对话可以连续办理。
 锁定后，本段里的查找结果从界面收起，原话仍留在库里备查；更换客户不会把已收起的结果翻出来。
-能办理的事项写成对话里的短句（项目、数量、价格），句下只有「确认」和「不采用」。
+能办理的事项写成对话里的短句（项目、数量、价格）。同一句里有多项时一项一行，说明和病历提示另起一段。句下只有「确认」和「不采用」。
 点确认并在页面上再次确认后，才调用与现有开单页相同的写入逻辑。
 对话里打出「确认」不会落库，也不会收起还没确认的句子。
 员工改口、点不采用或更换客户/宠物后，旧的待确认句子从界面消失，数据库仍保留。
@@ -2441,21 +2441,26 @@ def _num_text(value: Any) -> str:
     return _trim_num(number)
 
 
+def _item_line(value: Any) -> str:
+    """一项占一行。项内的换行折成空格，避免把名称、数量、单价拆开。"""
+    return re.sub(r"(?:\r\n|\r|\n)+", " ", str(value or "")).strip()
+
+
 def ready_chat_line(kind: str, payload: dict) -> str:
-    """待确认句：项目、数量、价格和会写入什么。不是表单。"""
+    """待确认句。多项各占一行，说明和病历提示空一行后另起一段。不是表单。"""
     fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
     items = [row for row in (payload.get("items") or []) if isinstance(row, dict)]
     facts: list[str] = []
     if kind == "visit_chart":
-        parts = []
         for key, label in (
             ("chief_complaint", "主诉"), ("physical_exam", "体格检查"),
             ("diagnosis", "诊断"), ("treatment_plan", "治疗计划"),
         ):
             value = str(fields.get(key) or "").strip()
             if value:
-                parts.append(f"{label}{value}")
-        facts.append("，".join(parts) if parts else "病历")
+                facts.append(f"{label}{value}")
+        if not facts:
+            facts.append("病历")
     elif kind == "appointment":
         service = str(fields.get("service_name") or fields.get("category_label") or "预约")
         when = " ".join(
@@ -2519,8 +2524,9 @@ def ready_chat_line(kind: str, payload: dict) -> str:
             if price:
                 bit += f"，单价 {price}"
             facts.append(bit)
-    body = "；".join(fact for fact in facts if fact) or _KIND_NOUN.get(kind, "这项")
-    tail = {
+    item_lines = [_item_line(fact) for fact in facts]
+    item_lines = [fact for fact in item_lines if fact] or [_KIND_NOUN.get(kind, "这项")]
+    notes = [{
         "visit_chart": "点确认后写入病历，不收款。",
         "prescription": "点确认后只存处方草稿，不扣库存、不收费、不发药。",
         "exam": "点确认后写入检查单，不自动收款，不上传报告。",
@@ -2531,17 +2537,18 @@ def ready_chat_line(kind: str, payload: dict) -> str:
         "vaccine": "点确认后开疫苗，不自动收款。",
         "deworming": "点确认后开驱虫，不自动收款。",
         "appointment": "点确认后写入日历，不开单、不收款、不扣库存。",
-    }.get(kind, "点确认后才会写入。")
-    extra = ""
+    }.get(kind, "点确认后才会写入。")]
     visit_id = int(payload.get("visit_id") or 0)
     choices = payload.get("choices") or []
     if visit_id:
-        extra = f"挂到病历 #{visit_id}。"
+        notes.append(f"挂到病历 #{visit_id}。")
     elif choices:
         ids = [str(row.get("id")) for row in choices if isinstance(row, dict) and row.get("id")]
         shown = "、".join(f"#{item}" for item in ids[:4])
-        extra = f"有多份未结束病历（{shown}），回复病历号后再点确认。"
-    return _plain(f"{body}。{tail}{extra}", 800)
+        if shown:
+            notes.append(f"有多份未结束病历（{shown}），回复病历号后再点确认。")
+    # 项目之间只换行，不空行；说明段前面空一行。单项也不会被拆成多行。
+    return _plain("\n".join(item_lines) + "\n\n" + "\n".join(notes), 800)
 
 
 def confirmed_summary(kind: str, payload: dict) -> str:

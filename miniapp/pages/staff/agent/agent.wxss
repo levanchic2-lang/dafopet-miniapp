@@ -26,6 +26,9 @@
 .bubble{margin-bottom:16rpx;padding:20rpx 22rpx;background:#fff;border:1rpx solid #d8d8d4;font-size:23rpx;line-height:1.65;white-space:pre-wrap}
 .bubble.user{background:#171717;color:#fff;border-color:#171717}
 .bubble-meta{margin-bottom:8rpx;color:#8a8a8a;font-size:18rpx;letter-spacing:1rpx}
+.bubble-copy{display:block}
+.bubble-line{display:block;word-break:break-word}
+.bubble-line.is-blank{min-height:1.65em;overflow:hidden}
 .bubble.user .bubble-meta{color:#bdbdb9}
 .draft-card{margin:8rpx 0 22rpx;background:#fff;border:1rpx solid #171717}
 .ready-bubble{margin-bottom:16rpx}

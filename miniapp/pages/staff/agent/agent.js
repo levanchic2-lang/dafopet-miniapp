@@ -1,5 +1,6 @@
 const { staffGet, staffPost, staffUpload } = require("../../../utils/api");
 const { runWithPrivacyGuard } = require("../../../utils/privacy");
+const { bubbleLines, visibleText } = require("./lines");
 
 function pad2(value) { return String(value).padStart(2, "0"); }
 
@@ -24,6 +25,7 @@ function presentThread(messages, locked, expandedIds) {
     return true;
   }).map((item) => {
     item.expanded = !!(item.id && open[item.id]);
+    item.contentLines = bubbleLines(visibleText(item));
     return item;
   });
 }
