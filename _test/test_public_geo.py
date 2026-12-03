@@ -149,7 +149,11 @@ check(
     and 'rel="canonical" href="https://dafopet.com/tnr"' in tnr_html,
     "",
 )
-check("规范地址不跟测试主机走", "testserver" not in stores_html and "testserver" not in tnr_html, "")
+check(
+    "规范地址不跟测试主机走",
+    "testserver" not in stores_html and "testserver" not in tnr_html and "testserver" not in home_html,
+    "",
+)
 
 for store in STORES:
     check(
@@ -232,11 +236,33 @@ check(
     and ">登录</a>" in home_html,
     "",
 )
+HOME_DESCRIPTION = (
+    "大风动物医院，深圳龙岗横岗店与龙华东环店。"
+    "对外营业时间每日 09:00–22:00（北京时间）。"
+    "无主流浪猫绝育可通过微信小程序 dafopet 申请。"
+)
+check(
+    "首页规范地址、收录与说明",
+    "<title>大风动物医院 · 流浪猫 TNR 申请</title>" in home_html
+    and 'rel="canonical" href="https://dafopet.com/"' in home_html
+    and 'name="robots" content="index,follow"' in home_html
+    and f'name="description" content="{HOME_DESCRIPTION}"' in home_html
+    and "https://testserver" not in home_html
+    and "VeterinaryCare" not in home_html
+    and 'type="application/ld+json"' not in home_html,
+    home_html[home_html.find("<title>"):home_html.find("</head>")],
+)
 check(
     "首页只增加资料链接",
     'href="/stores">门店信息与流浪猫绝育说明</a>' in home_html
     and "吸入麻醉" not in home_html
     and "geo_base.html" not in home_html,
+    "",
+)
+base_src = (ROOT / "templates/uk/_base.html").read_text(encoding="utf-8")
+check(
+    "后台基模板默认 head 不标可收录",
+    'content="index,follow"' not in base_src and 'rel="canonical"' not in base_src,
     "",
 )
 facts = homepage_facts()
@@ -313,11 +339,13 @@ for path in (
 
 default_locs = sitemap_locs(sitemap.text)
 check(
-    "默认站点地图只有两张公开页",
+    "默认站点地图包含首页与两张公开页",
     default_locs == [
+        "https://dafopet.com/",
         "https://dafopet.com/stores",
         "https://dafopet.com/tnr",
-    ],
+    ]
+    and all("testserver" not in loc for loc in default_locs),
     str(default_locs),
 )
 
@@ -337,11 +365,15 @@ check("原有公开站开启后仍放行 /site", robots_allows(indexed, "/site/p
 check("预览路径仍然关闭", not robots_allows(indexed, "/site-preview"), "")
 check(
     "规范地址不改成其他域名",
-    "https://dafopet.com/stores" in indexed_locs
+    "https://dafopet.com/" in indexed_locs
+    and "https://dafopet.com/stores" in indexed_locs
+    and "https://dafopet.com/tnr" in indexed_locs
+    and "https://brand.example/" not in indexed_locs
     and "https://brand.example/stores" not in indexed_locs
     and "https://brand.example/site" in indexed_locs
     and "https://brand.example/site/published-note" in indexed_locs
     and "draft-note" not in "".join(indexed_locs)
+    and not any("testserver" in loc for loc in indexed_locs)
     and not any("/consent" in loc or "/admin" in loc for loc in indexed_locs),
     str(indexed_locs),
 )
