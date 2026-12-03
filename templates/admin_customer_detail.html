@@ -426,6 +426,16 @@
  <span class="cust-name">{{ cust.name or '未命名' }}</span>
  {% if cust.phone %}<span style="font-size:0.95rem;color:#6b7280;"><i data-lucide="phone"></i> {{ cust.phone }}</span>{% endif %}
  </div>
+ <a href="/admin/customers/{{ cust.id }}?tab=invoices&invoice_scope=all" title="{{ spend['hint'] }}" style="display:inline-block;margin-top:.55rem;text-decoration:none;color:inherit;">
+   <div style="font-size:.78rem;color:#6b7280;">累计消费 · {{ spend['owner_note'] }}</div>
+   <div style="font-size:1.45rem;font-weight:700;font-variant-numeric:tabular-nums;">¥{{ '%.2f'|format(spend['total']) }}</div>
+   <div style="font-size:.75rem;color:#6b7280;">{{ spend['hint'] }}</div>
+   {% if spend['split'] %}
+   <div style="font-size:.75rem;color:#374151;margin-top:.15rem;">
+     {% for s in spend['split'] %}{{ s['store'] }} ¥{{ '%.2f'|format(s['amount']) }}{% if not loop.last %} · {% endif %}{% endfor %}
+   </div>
+   {% endif %}
+ </a>
 
  {# ── 头部信号 chip（仅当有数据时显示，干净不当装饰） ── #}
  {% set _has_signal = (unpaid_total and unpaid_total > 0) or (wallet_balance and wallet_balance > 0) or (held_deposits_total and held_deposits_total > 0) or (active_packages_count and active_packages_count > 0) or (active_coupons_count and active_coupons_count > 0) %}
@@ -1004,7 +1014,7 @@
        <div style="font-size:1.4rem;font-weight:600;margin-top:.3rem;color:#111827;">¥{{ '%.2f'|format(wallet_lifetime_recharge) }}</div>
      </div>
      <div style="background:#f3f4f6;border-radius:12px;padding:1.1rem 1.2rem;">
-       <div style="font-size:.82rem;color:var(--muted);">累计消费</div>
+       <div style="font-size:.82rem;color:var(--muted);">钱包累计扣款</div>
        <div style="font-size:1.4rem;font-weight:600;margin-top:.3rem;color:#111827;">¥{{ '%.2f'|format(wallet_lifetime_consume) }}</div>
      </div>
    </div>

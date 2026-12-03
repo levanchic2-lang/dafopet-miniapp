@@ -1,0 +1,49 @@
+{% extends "m_uk/_base.html" %}
+{% block title %}客户累计消费 · 大风动物医院{% endblock %}
+{% block topbar_title %}累&nbsp;计&nbsp;消&nbsp;费{% endblock %}
+{% block topbar_back %}<a href="/m/finance" class="ukm-topbar-back">‹</a>{% endblock %}
+
+{% block content %}
+<div class="ukm-page-head">
+  <h1>客&nbsp;户&nbsp;累&nbsp;计&nbsp;消&nbsp;费</h1>
+  <div class="meta">{{ report['hint'] }}{% if report['store'] %} · {{ report['store'] }}{% else %} · 两店合计{% endif %}</div>
+</div>
+
+<div class="ukm-section-head"><h2>{{ report['year'] }}&nbsp;年&nbsp;至&nbsp;今</h2></div>
+{% if report['ytd'] %}
+<div class="ukm-row-group">
+  {% for row in report['ytd'] %}
+  <a class="ukm-row" href="/m/customer/{{ row['customer_id'] }}">
+    <div class="ukm-row-body">
+      <div class="ukm-row-title">{{ row['name'] }}</div>
+      {% if row['split'] %}
+      <div class="ukm-row-sub">{% for s in row['split'] %}{{ s['store'] }} ¥{{ '%.2f'|format(s['amount']) }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+      {% endif %}
+    </div>
+    <div class="ukm-num" style="font-size:15px;">¥{{ '%.2f'|format(row['amount']) }}</div>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="ukm-empty"><div class="big">今&nbsp;年&nbsp;暂&nbsp;无</div>还没有计入今年的客户消费</div>
+{% endif %}
+
+<div class="ukm-section-head"><h2>累&nbsp;计</h2></div>
+{% if report['lifetime'] %}
+<div class="ukm-row-group">
+  {% for row in report['lifetime'] %}
+  <a class="ukm-row" href="/m/customer/{{ row['customer_id'] }}">
+    <div class="ukm-row-body">
+      <div class="ukm-row-title">{{ row['name'] }}</div>
+      {% if row['split'] %}
+      <div class="ukm-row-sub">{% for s in row['split'] %}{{ s['store'] }} ¥{{ '%.2f'|format(s['amount']) }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+      {% endif %}
+    </div>
+    <div class="ukm-num" style="font-size:15px;">¥{{ '%.2f'|format(row['amount']) }}</div>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="ukm-empty"><div class="big">暂&nbsp;无</div>还没有计入累计消费的客户</div>
+{% endif %}
+{% endblock %}

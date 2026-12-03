@@ -26,7 +26,12 @@ Page({
         type_label: preferLabel(x.type_label, x.type, txLabels, "未标明"),
         amount_label: (x.amount > 0 ? "+" : "") + x.amount.toFixed(2)
       }));
-      this.setData({ customer: result.customer || {}, summary: result.summary || {}, invoices: result.invoices || [], packages, deposits, coupons, walletTransactions });
+      const summary = Object.assign({}, result.summary || {});
+      const spend = Number(summary.lifetime_spend || 0);
+      summary.lifetime_spend_text = (Number.isFinite(spend) ? spend : 0).toFixed(2);
+      summary.lifetime_spend_split_text = (summary.lifetime_spend_split || [])
+        .map(row => row.store + " ¥" + Number(row.amount || 0).toFixed(2)).join(" · ");
+      this.setData({ customer: result.customer || {}, summary, invoices: result.invoices || [], packages, deposits, coupons, walletTransactions });
       wx.setNavigationBarTitle({ title: (result.customer && result.customer.name) || "客户档案" });
     } catch (e) {
       if (e && e.statusCode === 401) { wx.redirectTo({ url: "/pages/staff/login/login" }); return; }
@@ -34,6 +39,7 @@ Page({
     } finally { this.setData({ loading: false }); wx.stopPullDownRefresh(); }
   },
   setTab(e) { this.setData({ activeTab: e.currentTarget.dataset.tab }); },
+  openBilling() { this.setData({ activeTab: "billing" }); },
   openPet(e) { const id = Number(e.currentTarget.dataset.id || 0); if (id) wx.navigateTo({ url: "/pages/staff/pet/pet?id=" + id }); },
   openAgent() { if (this.data.id) wx.navigateTo({ url: "/pages/staff/agent/agent?customer_id=" + this.data.id }); },
   callCustomer() { if (this.data.customer.phone) wx.makePhoneCall({ phoneNumber: this.data.customer.phone }); },

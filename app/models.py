@@ -349,6 +349,10 @@ class Customer(Base):
     address: Mapped[str] = mapped_column(String(500), default="")
     source: Mapped[str] = mapped_column(String(40), default="")   # tnr / outpatient / beauty / surgery / manual
     notes: Mapped[str] = mapped_column(Text, default="")
+    # 已付收费单净额。NULL 表示尚未回填；计算见 app/services/customer_spend.py。
+    lifetime_spend: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    # JSON：{"东环店": 10.0, "横岗店": 20.0}，只存有金额的门店。
+    lifetime_spend_stores: Mapped[str] = mapped_column(Text, default="")
     # 员工内购档案：True 时单价按进价填、所有业绩/收入报表排除
     is_internal: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     # 关联的员工（可选，用于内购报表归属）
@@ -1508,7 +1512,7 @@ class Wallet(Base):
     balance_principal: Mapped[float] = mapped_column(Float, default=0.0)   # 余额-本金部分（充值实付）
     balance_bonus:     Mapped[float] = mapped_column(Float, default=0.0)   # 余额-赠送部分（送的部分）
     lifetime_recharge: Mapped[float] = mapped_column(Float, default=0.0)   # 累计充值
-    lifetime_consume:  Mapped[float] = mapped_column(Float, default=0.0)   # 累计消费
+    lifetime_consume:  Mapped[float] = mapped_column(Float, default=0.0)   # 钱包累计扣款
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

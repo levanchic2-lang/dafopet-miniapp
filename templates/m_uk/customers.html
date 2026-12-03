@@ -58,6 +58,10 @@
           {% endif %}
         </div>
       </div>
+      <div style="text-align:right;margin-right:8px;">
+        <div style="font-family:var(--font-serif);font-style:italic;font-size:10px;letter-spacing:1px;color:var(--ink-3);">累计消费</div>
+        <div class="ukm-num" style="font-size:14px;">¥{{ '%.2f'|format(r.c.lifetime_spend or 0) }}</div>
+      </div>
       <span class="ukm-row-arrow">›</span>
     </a>
     {% endfor %}

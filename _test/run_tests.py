@@ -98,6 +98,13 @@ def run_apply_units() -> int:
     )
     if geo.returncode != 0:
         return geo.returncode
+    print("[0/4] 客户累计消费")
+    spend = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_customer_lifetime_spend.py")],
+        cwd=ROOT,
+    )
+    if spend.returncode != 0:
+        return spend.returncode
     print("[0/4] 员工小程序接诊助手草稿")
     agent = subprocess.run(
         [sys.executable, str(ROOT / "_test" / "test_staff_agent.py")],

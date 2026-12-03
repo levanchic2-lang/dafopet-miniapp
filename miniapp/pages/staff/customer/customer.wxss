@@ -1,2 +1,7 @@
 @import "../../../staff.wxss";
 @import "../record-detail.wxss";
+
+.spend-bar { margin:0 -28rpx 0; padding:22rpx 28rpx 20rpx; background:#fff; border-bottom:1rpx solid #d8d8d4; }
+.spend-label { color:#777; font-size:22rpx; letter-spacing:2rpx; }
+.spend-amount { margin-top:6rpx; font-size:40rpx; font-weight:700; font-variant-numeric:tabular-nums; }
+.spend-hint, .spend-split { margin-top:8rpx; color:#777; font-size:22rpx; line-height:1.5; }

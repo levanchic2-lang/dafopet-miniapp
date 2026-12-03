@@ -80,6 +80,10 @@
     </h1>
   </div>
   <div>
+    <a href="/admin/reports/customer-spend{% if store %}?store={{ store }}{% endif %}"
+       style="background:var(--paper); color:var(--ink); border:0.5px solid var(--ink); padding:8px 18px; cursor:pointer; font-family:var(--font-serif); font-size:10pt; font-weight:700; text-decoration:none; display:inline-block; margin-right:8px;">
+      客&nbsp;户&nbsp;累&nbsp;计&nbsp;消&nbsp;费
+    </a>
     <a href="/admin/reports/revenue/export?preset={{ preset }}&date_from={{ df }}&date_to={{ dt }}&store={{ store }}"
        style="background:var(--paper); color:var(--ink-2); border:0.5px solid var(--hair); padding:8px 18px; cursor:pointer; font-family:var(--font-serif); font-size:10pt; font-style:italic; font-weight:400; text-decoration:none; display:inline-block;">
       导&nbsp;出&nbsp;Excel
