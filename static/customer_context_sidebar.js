@@ -38,7 +38,18 @@
       const items = [];
       if (s.register_date) items.push(`<div>注册 <b>${s.register_date}</b></div>`);
       if (s.pet_count) items.push(`<div>名下 <b>${s.pet_count}</b> 只宠物</div>`);
-      if (s.lifetime_paid > 0) items.push(`<div>累计消费 <b>${moneyFmt(s.lifetime_paid)}</b></div>`);
+      const spend = (s.lifetime_spend === 0 || s.lifetime_spend) ? s.lifetime_spend : 0;
+      const split = (s.lifetime_spend_split || []).map(row => `${row.store} ${moneyFmt(row.amount)}`).join(" · ");
+      const hint = s.lifetime_spend_hint || "已付收费单净额，不含充值，退款按净额";
+      const ownerNote = s.lifetime_spend_owner_note || "按主人统计，含名下全部宠物";
+      const customerId = host.getAttribute("data-customer-id") || "";
+      const spendLink = customerId
+        ? `<a href="/admin/customers/${customerId}?tab=invoices&invoice_scope=all" style="color:inherit;font-weight:700;">${moneyFmt(spend)}</a>`
+        : `<b>${moneyFmt(spend)}</b>`;
+      items.push(
+        `<div>累计消费 ${spendLink}` +
+        `<div style="font-size:.72rem;color:#94a3b8;">${hint} · ${ownerNote}${split ? " · " + split : ""}</div></div>`
+      );
       if (s.last_visit) items.push(`<div>上次到店 <b>${s.last_visit}</b></div>`);
       if (items.length) {
         cards.push(`

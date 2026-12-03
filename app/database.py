@@ -85,9 +85,26 @@ def init_db():
     with _init_db_lock():
         Base.metadata.create_all(bind=engine)
         _try_sqlite_migrations()
+        _backfill_customer_lifetime_spend()
         _heal_sales_order_payment_statuses()
         _seed_data()
         _heal_rabies_pet_links()
+
+
+def _backfill_customer_lifetime_spend() -> None:
+    """首次加上累计消费列后，把 NULL 回填成已付收费单净额。"""
+    try:
+        from app.services.customer_spend import backfill_uncomputed
+        db = SessionLocal()
+        try:
+            if backfill_uncomputed(db):
+                db.commit()
+            else:
+                db.rollback()
+        finally:
+            db.close()
+    except Exception as exc:
+        print(f"[lifetime_spend] backfill skipped: {exc}")
 
 
 def _heal_sales_order_payment_statuses() -> None:
@@ -3003,6 +3020,16 @@ def _try_sqlite_migrations() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_staff_agent_messages_session "
                 "ON staff_agent_messages(session_id, id)"
             ))
+
+            cust_cols = {c[1] for c in conn.execute(text("PRAGMA table_info(customers)")).fetchall()}
+            if cust_cols and "lifetime_spend" not in cust_cols:
+                conn.execute(text("ALTER TABLE customers ADD COLUMN lifetime_spend REAL"))
+            if cust_cols and "lifetime_spend_stores" not in cust_cols:
+                conn.execute(text("ALTER TABLE customers ADD COLUMN lifetime_spend_stores TEXT DEFAULT ''"))
+            if cust_cols:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS idx_customers_lifetime_spend ON customers(lifetime_spend)"
+                ))
 
             conn.commit()
     except Exception:

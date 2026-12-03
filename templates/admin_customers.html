@@ -204,6 +204,9 @@
         <th>客户</th>
         <th>手机号</th>
         <th>来源</th>
+        <th style="text-align:right;" title="已付收费单净额，不含充值，退款按净额">
+          <a href="?q={{ q }}&sort={{ 'spend_asc' if sort|default('') == 'spend' else 'spend' }}{% if wb_store %}&store={{ wb_store }}{% endif %}" style="color:inherit;">累计消费</a>
+        </th>
         <th>创建时间</th>
         <th style="text-align:right;">操作</th>
       </tr>
@@ -223,6 +226,7 @@
             {% elif c.source == 'rabies' %}<span class="pill pill-info">狂犬疫苗</span>
             {% else %}<span class="pill pill-gray">{{ c.source or '—' }}</span>{% endif %}
           </td>
+          <td data-label="累计消费" style="text-align:right;font-variant-numeric:tabular-nums;" title="已付收费单净额，不含充值，退款按净额">¥{{ '%.2f'|format(c.lifetime_spend or 0) }}</td>
           <td data-label="创建时间" style="color:var(--muted);font-size:0.82rem;">{{ (c.created_at | bjtime).strftime('%Y-%m-%d') if c.created_at else '—' }}</td>
           <td class="actions" style="text-align:right;" onclick="event.stopPropagation();">
             <a href="/admin/customers/{{ c.id }}" class="btn secondary" style="font-size:0.78rem;padding:0.25rem 0.65rem;">查看 <i data-lucide="arrow-right"></i></a>

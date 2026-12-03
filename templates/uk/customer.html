@@ -410,6 +410,16 @@
     {% if cust.is_internal %}<span style="display:inline-block;font-family:var(--font-serif);font-size:10pt;letter-spacing:2px;padding:2px 10px;margin-left:10px;border:0.5px solid var(--accent-amber);color:var(--accent-amber);vertical-align:middle;font-weight:400;">员&nbsp;工&nbsp;内&nbsp;购</span>{% endif %}
     <span class="sub">客户档案 · 编号 {{ cust.id }}{% if cust.phone %} · {{ cust.phone }}{% endif %}</span></h1>
   <div class="meta">建档 {{ (cust.created_at | bjtime).strftime('%Y 年 %m 月 %d 日') }} · 来源 <em>{{ cust.source | source_zh }}</em>{% if cust.is_internal %} · <em style="color:var(--accent-amber);">内购单按进价开单、不计入业绩报表</em>{% endif %}</div>
+  <a href="/admin/customers/{{ cust.id }}?tab=invoices&invoice_scope=all" title="{{ spend['hint'] }}" style="display:inline-block;margin-top:18px;text-decoration:none;color:inherit;">
+    <div style="font-family:var(--font-serif);font-style:italic;font-size:9pt;letter-spacing:2px;color:var(--ink-3);">累计消费</div>
+    <div class="num" style="font-size:26pt;font-weight:700;line-height:1.15;margin-top:2px;">¥{{ '%.2f'|format(spend['total']) }}</div>
+    <div style="font-family:var(--font-serif);font-style:italic;font-size:9pt;color:var(--ink-3);letter-spacing:0.5px;margin-top:4px;">{{ spend['hint'] }} · {{ spend['owner_note'] }}</div>
+    {% if spend['split'] %}
+    <div style="font-family:var(--font-serif);font-size:9.5pt;color:var(--ink-2);margin-top:4px;">
+      {% for s in spend['split'] %}{{ s['store'] }} ¥{{ '%.2f'|format(s['amount']) }}{% if not loop.last %} · {% endif %}{% endfor %}
+    </div>
+    {% endif %}
+  </a>
 
   {# 按钮在副标下方 - match demo #}
   <div class="actions" style="margin-top:20px;">
@@ -503,8 +513,8 @@
             <div class="label">钱包余额</div>
             <div class="amount">{{ '%.2f'|format(wallet_balance) }}</div>
             <div class="sub">
-              累计充值 <b>¥{{ '%.0f'|format(wallet_lifetime_recharge) }}</b>
-              · 累计消费 <b>¥{{ '%.0f'|format(wallet_lifetime_consume) }}</b>
+              累计充值 <b>¥{{ '%.2f'|format(wallet_lifetime_recharge) }}</b>
+              · 钱包累计扣款 <b>¥{{ '%.2f'|format(wallet_lifetime_consume) }}</b>
             </div>
           </div>
           {# 押金（点击跳押金 tab）#}
@@ -1078,7 +1088,7 @@
           <div class="val sub">¥{{ '%.2f'|format(wallet_lifetime_recharge) }}</div>
         </div>
         <div class="wallet-stat">
-          <div class="lbl">累计消费</div>
+          <div class="lbl">钱包累计扣款</div>
           <div class="val sub">¥{{ '%.2f'|format(wallet_lifetime_consume) }}</div>
         </div>
       </div>

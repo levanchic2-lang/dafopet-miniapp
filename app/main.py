@@ -4203,17 +4203,18 @@ async def api_admin_customer_context(
     if customer_id:
         cust = db.get(Customer, customer_id)
         if cust:
+            from app.services.customer_spend import compute_customer_spend
             pet_count = db.query(func.count(Pet.id)).filter(Pet.customer_id == customer_id).scalar() or 0
-            paid_total = db.query(func.coalesce(func.sum(Invoice.total_amount), 0)).filter(
-                Invoice.customer_id == customer_id,
-                Invoice.payment_status == "paid",
-            ).scalar() or 0
+            spend = compute_customer_spend(db, customer_id)
             last_visit = db.query(Visit.visit_date).filter(Visit.customer_id == customer_id)\
                 .order_by(Visit.visit_date.desc(), Visit.id.desc()).first()
             data["summary"] = {
                 "register_date": (cust.created_at + timedelta(hours=8)).strftime("%Y-%m-%d") if cust.created_at else "",
                 "pet_count": int(pet_count),
-                "lifetime_paid": round(float(paid_total), 2),
+                "lifetime_spend": spend["total"],
+                "lifetime_spend_hint": spend["hint"],
+                "lifetime_spend_split": spend["split"],
+                "lifetime_spend_owner_note": spend["owner_note"],
                 "last_visit": (last_visit[0] if last_visit else "") or "",
             }
 
@@ -9110,6 +9111,7 @@ async def api_staff_miniapp_customer_detail(
     deposit_available = sum(max(0.0, float(d.amount or 0) - float(d.applied_amount or 0) - float(d.refunded_amount or 0))
                             for d in deposits if d.status in ("held", "partial_refund"))
     unpaid_total = sum(row["remaining"] for row in invoice_rows)
+    spend = _customer_spend_view(db, customer.id)
     return {
         "ok": True,
         "customer": {
@@ -9124,6 +9126,10 @@ async def api_staff_miniapp_customer_detail(
             "deposit_available": round(deposit_available, 2), "unpaid_total": round(unpaid_total, 2),
             "active_packages": sum(1 for p in packages if p.status == "active" and p.used_count < p.total_uses),
             "available_coupons": sum(1 for c in coupons if c.status == "issued"),
+            "lifetime_spend": spend["total"],
+            "lifetime_spend_hint": spend["hint"],
+            "lifetime_spend_split": spend["split"],
+            "lifetime_spend_owner_note": spend["owner_note"],
         },
         "invoices": invoice_rows,
         "wallet_transactions": [{
@@ -12899,6 +12905,7 @@ async def page_admin_customers(
     q: str = Query(""),
     page: int = Query(1),
     store: str = Query(""),
+    sort: str = Query(""),
 ):
     """今日工作台 + 客户档案速查。
 
@@ -12950,7 +12957,14 @@ async def page_admin_customers(
             ))
         query = query.filter(or_(*_conds))
     total = query.count()
-    customers = query.order_by(Customer.id.desc()).offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
+    sort = sort if sort in ("spend", "spend_asc") else ""
+    if sort == "spend":
+        query = query.order_by(func.coalesce(Customer.lifetime_spend, 0).desc(), Customer.id.desc())
+    elif sort == "spend_asc":
+        query = query.order_by(func.coalesce(Customer.lifetime_spend, 0).asc(), Customer.id.desc())
+    else:
+        query = query.order_by(Customer.id.desc())
+    customers = query.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
 
     # 工作台数据：staff 锁本店；superadmin 可通过 ?store=东环店/横岗店 切
     admin_store = _get_admin_store(request)
@@ -12973,6 +12987,7 @@ async def page_admin_customers(
         {
             "customers": customers,
             "q": q,
+            "sort": sort,
             "page": page,
             "total": total,
             "page_size": PAGE_SIZE,
@@ -13200,6 +13215,8 @@ def _merge_customers(db: Session, primary_id: int, secondary_ids: list[int]) -> 
             db.delete(sc)
         moved["customers_deleted"] = len(sec_custs)
     db.flush()
+    from app.services.customer_spend import refresh_customer_spend
+    refresh_customer_spend(db, primary_id)
     return moved
 
 
@@ -13965,6 +13982,11 @@ async def admin_customers_import_post(
     )
 
 
+def _customer_spend_view(db: Session, customer_id: int | None) -> dict:
+    from app.services.customer_spend import compute_customer_spend
+    return compute_customer_spend(db, customer_id)
+
+
 @app.get("/admin/customers/{customer_id}", response_class=HTMLResponse)
 async def page_admin_customer_detail(
     customer_id: int,
@@ -14254,6 +14276,7 @@ async def page_admin_customer_detail(
             "wallet_refundable_balance": wallet_refundable_balance,
             "wallet_lifetime_recharge": wallet_lifetime_recharge,
             "wallet_lifetime_consume": wallet_lifetime_consume,
+            "spend": _customer_spend_view(db, customer_id),
             "wallet_txs": wallet_txs,
             # 套餐
             "customer_packages": customer_packages,
@@ -14886,6 +14909,9 @@ def _reverse_wallet_recharge(
             inv.payment_status = "refunded"
             inv.paid_at = None
             inv.notes = ((inv.notes or "") + f"\n[钱包充值已撤销 by {operator}]").strip()
+            if inv.customer_id:
+                from app.services.customer_spend import refresh_customer_spend
+                refresh_customer_spend(db, inv.customer_id)
     db.flush()
     return reversal
 
@@ -21073,7 +21099,11 @@ def _purge_visit_deep(db: Session, visit: Visit, *, keep_paid_invoices: bool = T
     db.query(Deposit).filter(Deposit.visit_id == vid).update({"visit_id": None}, synchronize_session=False)
     db.query(PackageRedemption).filter(PackageRedemption.visit_id == vid).update({"visit_id": None}, synchronize_session=False)
 
+    spend_customer_id = visit.customer_id
     db.delete(visit)
+    if spend_customer_id:
+        from app.services.customer_spend import refresh_customer_spend
+        refresh_customer_spend(db, spend_customer_id)
     return {"visit_id": vid, "skipped": False, "reason": "", "cnt": cnt}
 
 
@@ -30434,6 +30464,33 @@ async def admin_reports_revenue(
     })
 
 
+def _customer_spend_report_store(request: Request, store: str) -> str:
+    locked = _get_admin_store(request)
+    if locked:
+        return locked
+    return (store or "").strip()
+
+
+@app.get("/admin/reports/customer-spend", response_class=HTMLResponse)
+async def admin_reports_customer_spend(
+    request: Request,
+    db: Session = Depends(get_db),
+    store: str = Query(""),
+):
+    if not request.session.get("admin"):
+        return RedirectResponse("/admin/login")
+    from app.services.customer_spend import build_rankings
+    chosen = _customer_spend_report_store(request, store)
+    report = build_rankings(db, chosen)
+    return templates.TemplateResponse(request, "uk/reports_customer_spend.html", {
+        "report": report,
+        "store": report["store"],
+        "is_superadmin": request.session.get("admin_role") == "superadmin",
+        "store_options": ["东环店", "横岗店"],
+        "csrf_token": _get_csrf_token(request),
+    })
+
+
 @app.get("/admin/reports/performance", response_class=HTMLResponse)
 async def admin_reports_performance(
     request: Request,
@@ -32173,6 +32230,9 @@ def _invoice_recompute_status(db: Session, inv: Invoice) -> None:
         inv.payment_status = "unpaid"
         inv.paid_at = None
     _sync_sales_order_statuses_for_invoice(db, inv.id)
+    if inv.customer_id:
+        from app.services.customer_spend import refresh_customer_spend
+        refresh_customer_spend(db, inv.customer_id)
 
 
 @app.post("/admin/invoices/{inv_id}/insurance-service")
@@ -32855,6 +32915,9 @@ async def admin_invoice_refund(
     inv.payment_status = "refunded"
     inv.paid_at = None
     inv.notes = ((inv.notes or "") + f"\n[整单退款 by {operator} · 撤销 {voided} 笔]").strip()
+    if inv.customer_id:
+        from app.services.customer_spend import refresh_customer_spend
+        refresh_customer_spend(db, inv.customer_id)
     db.commit()
     _audit(db, request, "invoice_refund", application_id=None,
            detail={"invoice_id": inv_id, "voided_payments": voided})
@@ -32874,6 +32937,9 @@ async def admin_invoice_cancel(
     inv = db.get(Invoice, inv_id)
     if inv and inv.payment_status == "unpaid":
         inv.payment_status = "cancelled"
+        if inv.customer_id:
+            from app.services.customer_spend import refresh_customer_spend
+            refresh_customer_spend(db, inv.customer_id)
         db.commit()
     return RedirectResponse(f"/admin/invoices/{inv_id}?msg=收费单已取消", status_code=303)
 
@@ -33165,7 +33231,12 @@ async def admin_invoice_delete(
     _require_csrf(request, str(form.get("csrf_token", "")))
     inv = db.get(Invoice, inv_id)
     if inv:
+        spend_customer_id = inv.customer_id
         db.delete(inv)
+        db.flush()
+        if spend_customer_id:
+            from app.services.customer_spend import refresh_customer_spend
+            refresh_customer_spend(db, spend_customer_id)
         db.commit()
     return RedirectResponse("/admin/invoices?msg=已删除", status_code=303)
 
@@ -42794,6 +42865,7 @@ async def m_customer_profile(cust_id: int, request: Request, db: Session = Depen
     ctx.update({
         "cust": cust, "pets": pets,
         "wallet": wallet, "packages": packages,
+        "spend": _customer_spend_view(db, cust.id),
         "package_notices": _package_notices(db, request, cust.id, None),
         "visits": enriched_visits,
         "admitted": admitted,
@@ -42863,6 +42935,7 @@ async def m_pet_profile(pet_id: int, request: Request, db: Session = Depends(get
     ctx = _m_ctx(request, db, active_tab="customers")
     ctx.update({
         "pet": pet, "cust": cust,
+        "spend": _customer_spend_view(db, pet.customer_id),
         "visits": visits, "vaccinations": vaccinations,
         "dewormings": dewormings, "weights": weights,
         "admitted": admitted,
@@ -43258,6 +43331,17 @@ async def m_wallet_recharge_form(cust_id: int, request: Request, db: Session = D
         "wallet_balance": float(wallet.balance) if wallet else 0.0,
     })
     return templates.TemplateResponse(request, "m_uk/wallet_recharge.html", ctx)
+
+
+@app.get("/m/reports/customer-spend", response_class=HTMLResponse)
+async def m_reports_customer_spend(request: Request, db: Session = Depends(get_db)):
+    if not _admin_ok(request):
+        return RedirectResponse("/admin/login?next=/m/reports/customer-spend", status_code=303)
+    from app.services.customer_spend import build_rankings
+    report = build_rankings(db, _customer_spend_report_store(request, ""))
+    ctx = _m_ctx(request, db, active_tab="finance")
+    ctx["report"] = report
+    return templates.TemplateResponse(request, "m_uk/customer_spend_report.html", ctx)
 
 
 @app.get("/m/reports/revenue", response_class=HTMLResponse)
