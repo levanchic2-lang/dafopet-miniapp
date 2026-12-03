@@ -1,5 +1,11 @@
 {% extends "uk/_base.html" %}
 {% block title %}流浪猫绝育（TNR）申请 · 大风动物医院{% endblock %}
+{# 仅首页。不要把 index,follow 放进 uk/_base.html，以免后台页被标成可收录。 #}
+{% block extra_head %}
+  <link rel="canonical" href="https://dafopet.com/">
+  <meta name="robots" content="index,follow">
+  <meta name="description" content="大风动物医院，深圳龙岗横岗店与龙华东环店。对外营业时间每日 09:00–22:00（北京时间）。无主流浪猫绝育可通过微信小程序 dafopet 申请。">
+{% endblock %}
 {% block body %}
 <style>{% include "uk/_chrome.css" %}
 

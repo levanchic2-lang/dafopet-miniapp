@@ -26,7 +26,8 @@ FEE_LIMIT = "未在上面列出的术后治疗或其他额外项目，不按免�
 ELIGIBILITY = "仅限无主流浪猫。家养猫不能申请。"
 STORES_INTRO = "大风动物医院在深圳设有两家门店。"
 
-PUBLIC_PATHS = ("/stores", "/tnr")
+# 首页在最前。规范地址一律用 dafopet.com，不跟随请求主机。
+PUBLIC_PATHS = ("/", "/stores", "/tnr")
 # 这些前缀对应后台、接口、带凭证的客户页和上传文件。公开说明页不在其中。
 PRIVATE_PREFIXES = (
     "/admin/",
