@@ -77,6 +77,8 @@
           {% elif r['material_status'] == 'processing' %}<span class="uk-pill amber">生成中</span>
           {% elif r['material_status'] == 'failed' %}<span class="uk-pill red">生成失败</span>
           {% else %}<span class="uk-pill red">待准备</span>{% endif %}
+          {% if r['includes_registration'] %}<div class="im-sub">含挂号单</div>
+          {% elif r['registration_pending'] %}<div class="im-sub">重新生成后附挂号单</div>{% endif %}
         </td>
         <td class="right">
           {% if r['material_status'] == 'completed' and sh %}

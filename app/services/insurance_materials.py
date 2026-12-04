@@ -32,6 +32,7 @@ from app.models import (
     Prescription,
     VitalSignsLog,
     Visit,
+    WalkInRegistration,
     WeightRecord,
 )
 
@@ -282,6 +283,62 @@ def _make_image_zip(out_dir: Path, files: list[dict]) -> Path:
     return zip_path
 
 
+_MANIFEST_KIND_ZH = {
+    "medical_record": "病历",
+    "invoice": "收费单",
+    "registration_invoice": "挂号单",
+    "hospitalization": "住院记录",
+    "exam_report": "检查报告",
+    "exam_attachment": "原始附件",
+}
+
+
+def manifest_kind_label(kind: str) -> str:
+    """清单类型的中文名。图片页去掉末尾的 _image 后与原件同一类。"""
+    key = str(kind or "")
+    if key.endswith("_image"):
+        key = key[: -len("_image")]
+    return _MANIFEST_KIND_ZH.get(key, "材料")
+
+
+def snapshot_source_files(snapshot: InsuranceMaterialSnapshot) -> list[dict]:
+    """快照里的原件（不含逐页图片），供后台预览材料是否进包。"""
+    rows = []
+    for row in load_snapshot_files(snapshot):
+        if str(row.get("kind") or "").endswith("_image"):
+            continue
+        row["_kind_zh"] = manifest_kind_label(str(row.get("kind") or ""))
+        rows.append(row)
+    return rows
+
+
+def snapshot_includes_registration_invoice(snapshot: InsuranceMaterialSnapshot) -> bool:
+    for row in load_snapshot_files(snapshot):
+        kind = str(row.get("kind") or "")
+        if kind == "registration_invoice" or kind.startswith("registration_invoice_"):
+            return True
+    return False
+
+
+def _registration_invoice_ids_for_visit(db: Session, visit_id: int) -> set[int]:
+    """找回本病历对应的挂号单。
+
+    挂号费收费单的 visit_id 必须保持为空，否则 _sync_visit_invoice 会冲掉挂号明细。
+    关联与病历页一致：WalkInRegistration.visit_id，且挂号本身不是已取消。
+    收费单的取消、退款状态在这里不过滤，与按 Invoice.visit_id 收入的其他收费单相同。
+    """
+    rows = (
+        db.query(WalkInRegistration.invoice_id)
+        .filter(
+            WalkInRegistration.visit_id == visit_id,
+            WalkInRegistration.status != "cancelled",
+            WalkInRegistration.invoice_id.isnot(None),
+        )
+        .all()
+    )
+    return {int(invoice_id) for (invoice_id,) in rows if invoice_id}
+
+
 def snapshot_image_files(snapshot: InsuranceMaterialSnapshot) -> list[dict]:
     return [row for row in load_snapshot_files(snapshot) if str(row.get("kind") or "").endswith("_image")]
 
@@ -506,8 +563,20 @@ def generate_insurance_material_snapshot(
         .all()
         if hospitalization_invoice_ids else []
     )
+    # 不按 payment_status 排除取消或已退款收费单，挂号单沿用同一规则。
+    registration_invoice_ids = _registration_invoice_ids_for_visit(db, visit.id)
+    registration_invoices = (
+        db.query(Invoice)
+        .filter(Invoice.id.in_(registration_invoice_ids))
+        .order_by(Invoice.id.asc())
+        .all()
+        if registration_invoice_ids else []
+    )
     invoices = sorted(
-        {invoice.id: invoice for invoice in [*direct_invoices, *hospitalization_invoices]}.values(),
+        {
+            invoice.id: invoice
+            for invoice in [*direct_invoices, *hospitalization_invoices, *registration_invoices]
+        }.values(),
         key=lambda invoice: invoice.id,
     )
     for inv in invoices:
@@ -523,7 +592,9 @@ def generate_insurance_material_snapshot(
         if rcpt_store:
             inv_clinic_zh = f"大风动物医院（{rcpt_store.replace('店', '分院')}）"
             inv_clinic_en = f"DaFo Animal Hospital · {rcpt_store.replace('店', '')}"
-        inv_pdf = out_dir / f"收费单_{_safe_name(inv.invoice_no or ('INV%06d' % inv.id))}.pdf"
+        is_registration = inv.id in registration_invoice_ids
+        doc_name = "挂号单" if is_registration else "收费单"
+        inv_pdf = out_dir / f"{doc_name}_{_safe_name(inv.invoice_no or ('INV%06d' % inv.id))}.pdf"
         _render_pdf(
             templates,
             "admin_invoice_print.html",
@@ -542,10 +613,12 @@ def generate_insurance_material_snapshot(
             inv_pdf,
             db,
         )
-        _add_manifest_file(files, "invoice", f"收费单 {inv.invoice_no or inv.id}", inv_pdf, out_dir)
+        inv_label = f"{doc_name} {inv.invoice_no or inv.id}"
+        inv_kind = "registration_invoice" if is_registration else "invoice"
+        _add_manifest_file(files, inv_kind, inv_label, inv_pdf, out_dir)
         _pdf_to_jpegs(
             inv_pdf, image_dir, inv_pdf.stem, files, out_dir,
-            "invoice", f"收费单 {inv.invoice_no or inv.id}",
+            inv_kind, inv_label,
         )
 
     for order in exam_orders:

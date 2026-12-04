@@ -19207,6 +19207,20 @@ def _insurance_material_worklist_rows(db: Session, request: Request) -> list[dic
             if share.visit_id not in shares_by_visit:
                 shares_by_visit[share.visit_id] = share
 
+    from app.services.insurance_materials import snapshot_includes_registration_invoice
+
+    registration_visit_ids: set[int] = set()
+    if visit_ids:
+        registration_visit_ids = {
+            int(visit_id)
+            for (visit_id,) in db.query(WalkInRegistration.visit_id).filter(
+                WalkInRegistration.visit_id.in_(visit_ids),
+                WalkInRegistration.status != "cancelled",
+                WalkInRegistration.invoice_id.isnot(None),
+            ).all()
+            if visit_id
+        }
+
     rows = []
     for visit in visits:
         customer = db.get(Customer, visit.customer_id) if visit.customer_id else None
@@ -19221,6 +19235,7 @@ def _insurance_material_worklist_rows(db: Session, request: Request) -> list[dic
             material_status = "failed"
         else:
             material_status = "pending"
+        includes_registration = bool(latest and snapshot_includes_registration_invoice(latest))
         rows.append({
             "visit": visit,
             "customer": customer,
@@ -19228,6 +19243,12 @@ def _insurance_material_worklist_rows(db: Session, request: Request) -> list[dic
             "share": share,
             "latest": latest,
             "material_status": material_status,
+            "includes_registration": includes_registration,
+            "registration_pending": (
+                material_status == "completed"
+                and visit.id in registration_visit_ids
+                and not includes_registration
+            ),
         })
     return rows
 
@@ -19449,7 +19470,7 @@ async def admin_insurance_material_detail(
         .order_by(InsuranceMaterialSnapshot.version.desc(), InsuranceMaterialSnapshot.id.desc())
         .all()
     )
-    from app.services.insurance_materials import snapshot_image_files
+    from app.services.insurance_materials import snapshot_image_files, snapshot_source_files
 
     for s in snapshots:
         s._public_url = _insurance_material_public_url(request, share, s.version)
@@ -19460,6 +19481,7 @@ async def admin_insurance_material_detail(
         "pet": pet,
         "snapshots": snapshots,
         "latest": latest,
+        "latest_files": snapshot_source_files(latest) if latest else [],
         "public_url": _insurance_material_public_url(request, share, latest.version if latest else None),
         "is_superadmin": _is_superadmin(request),
         "csrf_token": _get_csrf_token(request),
@@ -19590,11 +19612,12 @@ async def public_insurance_materials(
     v: int | None = Query(None),
 ):
     share, snap = _public_insurance_snapshot_or_404(db, token, v)
-    from app.services.insurance_materials import load_snapshot_files
+    from app.services.insurance_materials import load_snapshot_files, manifest_kind_label
 
     files = load_snapshot_files(snap)
     for idx, item in enumerate(files):
         item["_idx"] = idx
+        item["_kind_zh"] = manifest_kind_label(str(item.get("kind") or ""))
     source_files = [item for item in files if not str(item.get("kind") or "").endswith("_image")]
     image_files = [item for item in files if str(item.get("kind") or "").endswith("_image")]
     return templates.TemplateResponse(request, "insurance_material_public.html", {
@@ -20207,6 +20230,16 @@ async def page_admin_visit_detail(
         sh.status == "active" and sh.generation_status == "processing"
         for sh in insurance_shares
     )
+    from app.services.insurance_materials import snapshot_source_files
+
+    insurance_pack_files: list[dict] = []
+    for sh in insurance_shares:
+        if sh._latest_snapshot is not None:
+            insurance_pack_files = snapshot_source_files(sh._latest_snapshot)
+            break
+    registration_pending_in_pack = bool(registration_by_invoice) and bool(insurance_pack_files) and not any(
+        str(row.get("kind") or "") == "registration_invoice" for row in insurance_pack_files
+    )
     public_case_draft = db.query(PublicContent).filter(
         PublicContent.source_visit_id == visit_id,
         PublicContent.content_type == "case",
@@ -20281,6 +20314,8 @@ async def page_admin_visit_detail(
         "insurance_shares": insurance_shares,
         "insurance_material_ready": insurance_material_ready,
         "insurance_material_generating": insurance_material_generating,
+        "insurance_pack_files": insurance_pack_files,
+        "registration_pending_in_pack": registration_pending_in_pack,
         "public_case_draft": public_case_draft,
         "followups": followups,
         "active_followups": active_followups,

@@ -763,6 +763,22 @@
       {% endfor %}
     </tbody>
   </table>
+  {% if registration_pending_in_pack %}
+  <div class="v-rel-empty">最新材料包尚未包含挂号单。重新生成后会附上，已经发出的旧版本不会改写。</div>
+  {% endif %}
+  {% if insurance_pack_files %}
+  <table class="v-rel-tbl">
+    <thead><tr><th>最新材料</th><th>类型</th></tr></thead>
+    <tbody>
+      {% for f in insurance_pack_files %}
+      <tr>
+        <td>{{ f['label'] or f['filename'] }}</td>
+        <td>{{ f['_kind_zh'] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
   {% else %}
   <div class="uk-empty" style="padding:18px 0;">还没有生成材料包</div>
   {% endif %}
