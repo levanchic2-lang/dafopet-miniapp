@@ -57,7 +57,7 @@
 {% if msg %}<div class="im-msg">{{ msg }}</div>{% endif %}
 {% if err %}<div class="im-msg" style="border-left-color:var(--accent-red);background:#fef0f0;color:var(--accent-red);">{{ err }}</div>{% endif %}
 {% if share.generation_status == 'processing' %}
-<div class="im-msg im-processing" id="generation-state">正在整理病历、收费单和检查报告，并生成图片版。材料较多时可能需要几分钟，可以离开本页，稍后再回来查看。</div>
+<div class="im-msg im-processing" id="generation-state">正在整理病历、挂号单、收费单和检查报告，并生成图片版。材料较多时可能需要几分钟，可以离开本页，稍后再回来查看。</div>
 {% elif share.generation_status == 'failed' %}
 <div class="im-msg" style="border-left-color:var(--accent-red);background:#fef0f0;color:var(--accent-red);">上次生成失败：{{ share.generation_error or '未知错误' }}</div>
 {% endif %}
@@ -118,6 +118,23 @@
   <div class="uk-empty">暂无快照版本，请先生成材料包。</div>
   {% endif %}
 </div>
+
+{% if latest_files %}
+<div class="im-card">
+  <h2>最新版本文件</h2>
+  <table class="im-tbl">
+    <thead><tr><th>文件</th><th>类型</th></tr></thead>
+    <tbody>
+      {% for f in latest_files %}
+      <tr>
+        <td>{{ f['label'] or f['filename'] }}</td>
+        <td>{{ f['_kind_zh'] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
 
 <div class="im-card">
   <h2>历史版本</h2>

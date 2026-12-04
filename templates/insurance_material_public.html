@@ -73,12 +73,7 @@
         {% for f in files %}
         <tr>
           <td>{{ f['label'] or f['filename'] }}</td>
-          <td>{{ {
-            'medical_record':'病历',
-            'invoice':'收费单',
-            'exam_report':'检查报告',
-            'exam_attachment':'原始附件'
-          }.get(f['kind'], f['kind']) }}</td>
+          <td>{{ f['_kind_zh'] }}</td>
           <td>{{ '%.1f'|format((f['size'] or 0) / 1024) }} KB</td>
           <td><a href="/insurance-materials/{{ share.token }}/snapshots/{{ snapshot.id }}/files/{{ f['_idx'] }}">下载</a></td>
         </tr>
