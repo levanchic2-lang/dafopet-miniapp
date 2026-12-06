@@ -32287,12 +32287,19 @@ async def admin_invoice_set_insurance_service(
         raise HTTPException(404, "收费单不存在")
     pet = db.get(Pet, inv.pet_id) if inv.pet_id else None
     _assert_store_access(request, inv.store, pet.store if pet else "")
+
+    def _redirect_with_msg(msg: str) -> RedirectResponse:
+        # 用文件顶部的 quote。此函数曾调用未导入的 _q，commit 成功后拼回跳会 NameError。
+        encoded = quote(msg, safe="")
+        fallback = f"/admin/invoices/{inv_id}?msg={encoded}"
+        target = _safe_next(next_url, fallback)
+        if target != fallback:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}msg={encoded}"
+        return RedirectResponse(target, status_code=303)
+
     if inv.payment_status not in ("unpaid", "partial"):
-        fallback = f"/admin/invoices/{inv_id}?msg=只有未结清账单可以调整保险标记"
-        return RedirectResponse(
-            _safe_next(next_url, fallback),
-            status_code=303,
-        )
+        return _redirect_with_msg("只有未结清账单可以调整保险标记")
     inv.is_insurance_service = enabled == "1"
     _audit(
         db,
@@ -32302,11 +32309,7 @@ async def admin_invoice_set_insurance_service(
     )
     db.commit()
     msg = "已标记为保险增值服务，账单已移入保险待结算" if inv.is_insurance_service else "已取消保险标记，账单已回到普通待收款"
-    fallback = f"/admin/invoices/{inv_id}?msg={_q(msg, safe='')}"
-    target = _safe_next(next_url, fallback)
-    if next_url:
-        target += ("&" if "?" in target else "?") + f"msg={_q(msg, safe='')}"
-    return RedirectResponse(target, status_code=303)
+    return _redirect_with_msg(msg)
 
 
 @app.post("/admin/invoices/{inv_id}/split")
