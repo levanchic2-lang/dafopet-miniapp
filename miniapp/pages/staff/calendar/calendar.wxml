@@ -10,7 +10,7 @@
   <view wx:else class="timeline-shell">
     <view class="timeline-days">
       <view class="time-spacer"></view>
-      <view wx:for="{{columns}}" wx:key="date" class="day-head {{item.is_today ? 'today' : ''}}"><text>{{item.weekday}}</text><strong>{{item.month}}/{{item.day}}</strong><small wx:if="{{item.blocks.length}}">美容休</small></view>
+      <view wx:for="{{columns}}" wx:key="date" class="day-head {{item.is_today ? 'today' : ''}} {{item.headKind}}"><text>{{item.weekday}}</text><strong>{{item.month}}/{{item.day}}</strong><small wx:if="{{item.headMark}}">{{item.headMark}}</small></view>
     </view>
     <scroll-view scroll-y class="timeline-scroll" scroll-top="390">
       <view class="timeline-body">
@@ -36,7 +36,10 @@
       <block wx:if="{{createStep === 'choice'}}">
         <view class="detail-eyebrow">{{createDate}} · {{createTime}}</view><view class="detail-title">新增日程</view>
         <button class="choice-card primary" bindtap="startCreateAppointment"><strong>新增{{track === 'beauty' ? '美容' : '医疗'}}预约</strong><text>选择客户、宠物、项目和时长</text></button>
-        <button wx:if="{{track === 'beauty'}}" class="choice-card" bindtap="createBeautyDayOff"><strong>美容师休息（全天）</strong><text>当天美容、洗护和造型无法预约</text></button>
+        <button wx:if="{{track === 'beauty' && !createDayOff}}" class="choice-card" bindtap="createBeautyDayOff"><strong>美容师休息（全天）</strong><text>当天美容、洗护和造型无法预约</text></button>
+        <button wx:if="{{track === 'beauty' && createDayOff}}" class="choice-card" bindtap="cancelBeautyDayOff"><strong>取消美容师休息</strong><text>取消后当天可以再约美容</text></button>
+        <button wx:if="{{track === 'beauty' && !createEarly}}" class="choice-card" bindtap="createBeautyEarly"><strong>早班（09:00–18:00）</strong><text>当天美容改到上午 9 点至下午 6 点，服务须在 6 点前结束</text></button>
+        <button wx:if="{{track === 'beauty' && createEarly}}" class="choice-card" bindtap="cancelBeautyEarly"><strong>取消早班</strong><text>取消后恢复 13:00–22:00</text></button>
       </block>
       <block wx:else>
         <view class="detail-eyebrow">NEW APPOINTMENT</view><view class="detail-title">新增预约</view>

@@ -49,7 +49,7 @@
  <input type="time" id="rs-time" step="300"/>
  <p id="rs-tnr-hint" style="display:none;margin:0.35rem 0 0.65rem;font-size:0.78rem;color:#6b4423;"></p>
  <label style="font-size:0.78rem;display:flex;gap:0.4rem;align-items:center;margin:0.2rem 0 0.8rem;">
-  <input type="checkbox" id="rs-override"/> 仍要改约（忽略容量和封锁，记入日志）
+  <input type="checkbox" id="rs-override"/> 仍要改约（忽略容量、封锁和早班时间，记入日志）
  </label>
  <div class="modal-btns">
  <button class="btn" id="rs-confirm-btn">确认改约</button>
@@ -112,6 +112,9 @@
  <button class="create-choice-btn" id="create-block-btn">
  <span class="icon"><i data-lucide="ban"></i></span>美容师不可用<br><small style="color:var(--muted);font-size:0.75rem;">全天或某段时间休息、请假</small>
  </button>
+ <button class="create-choice-btn" id="create-early-btn">
+ <span class="icon"><i data-lucide="clock"></i></span>早班（09:00–18:00）<br><small style="color:var(--muted);font-size:0.75rem;">当天美容改到上午 9 点至下午 6 点，服务须在 18:00 前结束</small>
+ </button>
  </div>
  <div id="block-form" style="display:none;">
  <label>标题</label>
@@ -124,6 +127,7 @@
  <option value="东环店">东环店</option>
  <option value="横岗店">横岗店</option>
  </select>
+ <div id="block-closure-fields">
  <label>封锁范围</label>
  <select id="block-track" style="margin-bottom:0.65rem;width:100%;">
  <option value="beauty" selected>仅美容线（美容/洗护/造型）— 美容师休息用这个</option>
@@ -134,6 +138,8 @@
  <input type="time" id="block-start" step="1800" style="margin-bottom:0.65rem;width:100%;"/>
  <label>结束时间（留空表示全天）</label>
  <input type="time" id="block-end" step="1800" style="margin-bottom:0.65rem;width:100%;"/>
+ </div>
+ <p id="early-note" style="display:none;margin:0 0 0.65rem;font-size:0.82rem;line-height:1.6;">美容早班是 09:00–18:00，整段服务须在 18:00 前结束。这不是封锁。若当天已设美容师休息，休息优先，早班不生效。</p>
  <label>备注（可选）</label>
  <input type="text" id="block-notes" style="margin-bottom:0.65rem;"/>
  <div class="modal-btns">
@@ -292,10 +298,14 @@ function blocksForDay(dateStr) {
 function blockIsPartial(b) {
  return !!(b && b.start_time && b.end_time);
 }
+function blockIsEarly(b) {
+ return !!b && (b.block_kind || '') === 'early_shift';
+}
 function blockTrackZh(b) {
  return {beauty:'美容', medical:'医疗', all:'全部'}[b.track || 'all'] || '全部';
 }
 function blockLabel(b) {
+ if (blockIsEarly(b)) return b.store ? `美容早班 09:00–18:00 · ${b.store}` : '美容早班 09:00–18:00';
  const tz = blockTrackZh(b);
  if (blockIsPartial(b)) return `${b.title}·${tz} ${b.start_time}-${b.end_time}`;
  return `${b.title}·${tz}`;
@@ -338,7 +348,8 @@ function renderMonth(body) {
 
  // 全天封锁
  dayBlocks.forEach(b => {
- html += `<div class="month-block-pill" onclick="event.stopPropagation();openBlockPopup(event,${b.id})" title="${blockLabel(b)}">${blockLabel(b)}</div>`;
+ const pill = blockIsEarly(b) ? 'month-block-pill early-shift' : 'month-block-pill';
+ html += `<div class="${pill}" onclick="event.stopPropagation();openBlockPopup(event,${b.id})" title="${blockLabel(b)}">${blockLabel(b)}</div>`;
  });
 
  // 预约（最多3条）
@@ -426,7 +437,9 @@ function renderTimeGrid(days) {
  allDayHtml += '<div class="allday-cell">';
  blocksForDay(ds).filter(b => !blockIsPartial(b)).forEach(b => {
  const tz = blockTrackZh(b);
- allDayHtml += `<div class="allday-block-pill" onclick="openBlockPopup(event,${b.id})" title="${blockLabel(b)}">${b.title}·${tz}</div>`;
+ const pill = blockIsEarly(b) ? 'allday-block-pill early-shift' : 'allday-block-pill';
+ const text = blockIsEarly(b) ? '美容早班 09:00–18:00' : `${b.title}·${tz}`;
+ allDayHtml += `<div class="${pill}" onclick="openBlockPopup(event,${b.id})" title="${blockLabel(b)}">${text}</div>`;
  });
  allDayHtml += '</div>';
  });
@@ -675,21 +688,24 @@ function openBlockPopup(ev, id) {
  if (!b) return;
  popupAppt = null;
 
- document.getElementById('pp-title').textContent = b.title;
- const when = blockIsPartial(b) ? (b.date + ' ' + b.start_time + '–' + b.end_time) : (b.date + ' 全天');
+ const early = blockIsEarly(b);
+ document.getElementById('pp-title').textContent = early ? '美容早班 09:00–18:00' : b.title;
+ const when = early ? (b.date + ' 09:00–18:00') : (blockIsPartial(b) ? (b.date + ' ' + b.start_time + '–' + b.end_time) : (b.date + ' 全天'));
  document.getElementById('pp-datetime').textContent = when;
  const trackZh = {beauty:'仅美容线', medical:'仅医疗线', all:'全部业务'}[b.track || 'all'] || '全部业务';
- document.getElementById('pp-badges').innerHTML =
-   `<span class="popup-badge" style="background:#e0e7ff;color:#3730a3;border-color:#a5b4fc;">${blockIsPartial(b) ? '时段封锁' : '全天封锁'}</span>` +
-   `<span class="popup-badge" style="background:#fef3c7;color:#92400e;border-color:#fcd34d;">${trackZh}</span>`;
+ document.getElementById('pp-badges').innerHTML = early
+   ? `<span class="popup-badge" style="background:#fdfcf8;color:#1a1a1a;border-color:#1a1a1a;">早班</span>`
+   : (`<span class="popup-badge" style="background:#e0e7ff;color:#3730a3;border-color:#a5b4fc;">${blockIsPartial(b) ? '时段封锁' : '全天封锁'}</span>` +
+   `<span class="popup-badge" style="background:#fef3c7;color:#92400e;border-color:#fcd34d;">${trackZh}</span>`);
  let rows = '';
  if (b.store) rows += row('门店', b.store);
- rows += row('封锁范围', trackZh + (b.track === 'beauty' ? '（医疗预约不受影响）' : b.track === 'medical' ? '（美容预约不受影响）' : ''));
+ if (early) rows += row('可约时间', '09:00–18:00，整段服务须在 18:00 前结束');
+ else rows += row('封锁范围', trackZh + (b.track === 'beauty' ? '（医疗预约不受影响）' : b.track === 'medical' ? '（美容预约不受影响）' : ''));
  if (b.notes) rows += row('备注', b.notes);
  document.getElementById('pp-rows').innerHTML = rows;
  document.getElementById('pp-notes').style.display='none';
  document.getElementById('pp-actions').innerHTML = `
- <button class="btn-cancel" onclick="doDeleteBlock(${b.id})">删除</button>
+ <button class="btn-cancel" onclick="doDeleteBlock(${b.id})">${early ? '取消早班' : '删除'}</button>
  <span class="popup-created"></span>
  `;
  positionPopup(ev);
@@ -736,7 +752,9 @@ async function doCancel(id) {
 }
 
 async function doDeleteBlock(id) {
- if (!confirm('删除此封锁？')) return;
+ const b = blocks.find(x => x.id === id);
+ const early = blockIsEarly(b);
+ if (!confirm(early ? '取消这一天的美容早班？取消后美容恢复 13:00–22:00。' : '删除此封锁？')) return;
  const res = await fetch(`/api/calendar/blocks/${id}/delete`, {
  method:'POST', headers:{'Content-Type':'application/json'},
  body: JSON.stringify({ csrf_token: CSRF })
@@ -875,15 +893,24 @@ document.getElementById('nt-confirm-btn').addEventListener('click', async () => 
 // 新建日程
 // ═══════════════════════════════════════════════════════
 let createDate='', createTime='';
+let createMode = 'block';
 function openCreateModal(date, time) {
  createDate=date; createTime=time;
+ createMode = 'block';
  document.getElementById('block-date').value = date;
  document.getElementById('block-form').style.display='none';
+ document.getElementById('early-note').style.display='none';
+ document.getElementById('block-closure-fields').style.display='block';
+ const choice = document.querySelector('#create-modal .create-choice');
+ if (choice) choice.style.display='';
  document.getElementById('create-modal').classList.add('visible');
 }
 function closeCreateModal() {
  document.getElementById('create-modal').classList.remove('visible');
  document.getElementById('block-form').style.display='none';
+ document.getElementById('early-note').style.display='none';
+ const choice = document.querySelector('#create-modal .create-choice');
+ if (choice) choice.style.display='';
 }
 
 document.getElementById('create-appt-btn').addEventListener('click', () => {
@@ -897,34 +924,52 @@ document.getElementById('create-appt-btn').addEventListener('click', () => {
  window.location.href = url;
 });
 
-document.getElementById('create-block-btn').addEventListener('click', () => {
+function showBlockForm(mode) {
+ createMode = mode;
  document.getElementById('block-store').value = store;
- document.getElementById('block-title').value = '美容师休息';
- document.getElementById('block-track').value = 'beauty';
+ document.getElementById('block-notes').value = '';
  document.getElementById('block-start').value = '';
  document.getElementById('block-end').value = '';
- document.getElementById('block-notes').value = '';
- document.getElementById('create-appt-btn').parentElement.style.display='none'; // hide choice
- document.getElementById('create-block-btn').parentElement.style.display='none';
- document.getElementById('block-form').style.display='block';
-});
+ const early = mode === 'early';
+ document.getElementById('block-title').value = early ? '美容早班' : '美容师休息';
+ document.getElementById('block-track').value = 'beauty';
+ document.getElementById('block-closure-fields').style.display = early ? 'none' : 'block';
+ document.getElementById('early-note').style.display = early ? 'block' : 'none';
+ const choice = document.querySelector('#create-modal .create-choice');
+ if (choice) choice.style.display = 'none';
+ document.getElementById('block-form').style.display = 'block';
+}
+
+document.getElementById('create-block-btn').addEventListener('click', () => showBlockForm('block'));
+document.getElementById('create-early-btn').addEventListener('click', () => showBlockForm('early'));
 
 document.getElementById('block-save-btn').addEventListener('click', async () => {
- const title = document.getElementById('block-title').value.trim() || '美容师休息';
  const date = document.getElementById('block-date').value;
  const st = document.getElementById('block-store').value;
- const track = document.getElementById('block-track').value || 'all';
- const start_time = document.getElementById('block-start').value || '';
- const end_time = document.getElementById('block-end').value || '';
  const notes = document.getElementById('block-notes').value.trim();
  if (!date) { toast('请填写日期'); return; }
- if ((start_time && !end_time) || (!start_time && end_time)) { toast('开始和结束时间要一起填，或都留空表示全天'); return; }
+ let body;
+ if (createMode === 'early') {
+  body = { csrf_token: CSRF, title: '美容早班', date, store: st, track: 'beauty', notes, block_kind: 'early_shift' };
+ } else {
+  const title = document.getElementById('block-title').value.trim() || '美容师休息';
+  const track = document.getElementById('block-track').value || 'all';
+  const start_time = document.getElementById('block-start').value || '';
+  const end_time = document.getElementById('block-end').value || '';
+  if ((start_time && !end_time) || (!start_time && end_time)) { toast('开始和结束时间要一起填，或都留空表示全天'); return; }
+  body = { csrf_token: CSRF, title, date, store: st, track, notes, start_time, end_time };
+ }
  const res = await fetch('/api/calendar/blocks/create', {
  method:'POST', headers:{'Content-Type':'application/json'},
- body: JSON.stringify({ csrf_token: CSRF, title, date, store: st, track, notes, start_time, end_time })
+ body: JSON.stringify(body)
  });
  const data = await res.json();
- if (data.ok) { closeCreateModal(); toast('已创建'); fetchEvents(); }
+ if (data.ok) {
+  closeCreateModal();
+  fetchEvents();
+  if (data.warning) alert(data.warning);
+  else toast(data.already_exists ? '当天已经设过' : '已保存');
+ }
  else toast('错误：'+(data.error||''));
 });
 

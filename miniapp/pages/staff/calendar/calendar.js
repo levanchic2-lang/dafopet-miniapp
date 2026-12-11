@@ -11,9 +11,27 @@ const beautySpeciesLabel = (species) => species === "cat" ? "猫" : species === 
 const beautyServiceLabel = (category) => category === "grooming" ? "造型" : category === "washcare" ? "洗护" : "";
 const beautyServiceName = (species, category) => `${beautySpeciesLabel(species)}${beautyServiceLabel(category)}`;
 const beautyDuration = (species) => species === "cat" ? 60 : 90;
-const buildColumns = (dates, appointments, blocks, track) => (dates || []).map((day) => ({
+const STORE_SHORT = {
+  "大风动物医院（东环店）": "东环店",
+  "大风动物医院（横岗店）": "横岗店",
+  "东环店": "东环店",
+  "横岗店": "横岗店"
+};
+const storeShort = (store) => STORE_SHORT[store] || store || "";
+const markApplies = (block, storeFull) => !block.store || block.store === storeShort(storeFull) || block.store === storeFull;
+const headFor = (closures, early) => {
+  if ((closures || []).length) return { headMark: "美容休", headKind: "off" };
+  if ((early || []).length) return { headMark: "早班", headKind: "early" };
+  return { headMark: "", headKind: "" };
+};
+const buildColumns = (dates, appointments, blocks, earlyShifts, track) => (dates || []).map((day) => ({
   ...day,
   blocks: track === "beauty" ? (blocks || []).filter((block) => block.date === day.date) : [],
+  earlyShifts: track === "beauty" ? (earlyShifts || []).filter((block) => block.date === day.date) : [],
+  ...headFor(
+    track === "beauty" ? (blocks || []).filter((block) => block.date === day.date) : [],
+    track === "beauty" ? (earlyShifts || []).filter((block) => block.date === day.date) : []
+  ),
   events: (appointments || []).filter((item) => item.date === day.date && (track === "beauty" ? isBeauty(item) : !isBeauty(item))).map((item) => {
     const hm = String(item.time || "08:00").split(":").map(Number);
     const minutes = Math.max(0, (hm[0] || 8) * 60 + (hm[1] || 0) - 480);
@@ -24,7 +42,8 @@ const buildColumns = (dates, appointments, blocks, track) => (dates || []).map((
 Page({
   data: {
     loading: true, error: "", profile: {}, start: "", dates: [], columns: [], track: "medical",
-    rawAppointments: [], rawBlocks: [],
+    rawAppointments: [], rawBlocks: [], rawEarly: [],
+    createDayOff: false, createEarly: false, createMarkAllStore: false,
     hours: [8,9,10,11,12,13,14,15,16,17,18,19,20,21,22],
     selected: null, editing: false, editDate: "", editTime: "", editService: "",
     editDuration: 30, editNotes: "", saving: false,
@@ -47,11 +66,12 @@ Page({
       const result = await staffGet("/api/staff-miniapp/calendar", { start: this.data.start, days: 3 });
       const rawAppointments = result.appointments || [];
       const rawBlocks = result.blocks || [];
-      const columns = buildColumns(result.dates || [], rawAppointments, rawBlocks, this.data.track);
+      const rawEarly = result.early_shifts || [];
+      const columns = buildColumns(result.dates || [], rawAppointments, rawBlocks, rawEarly, this.data.track);
       const stores = result.stores || [];
       const fixedStore = result.fixed_store || "";
       let storeIndex = Math.max(0, stores.findIndex((s) => s.value === (fixedStore || this.data.createStore)));
-      this.setData({ dates: result.dates || [], columns, rawAppointments, rawBlocks, stores, fixedStore, storeIndex,
+      this.setData({ dates: result.dates || [], columns, rawAppointments, rawBlocks, rawEarly, stores, fixedStore, storeIndex,
         tnrHours: result.tnr_hours || {},
         createStore: fixedStore || (stores[storeIndex] && stores[storeIndex].value) || "" });
     } catch (e) {
@@ -73,7 +93,7 @@ Page({
       ? [{value:"grooming",label:"造型"},{value:"washcare",label:"洗护"}]
       : [{value:"outpatient",label:"门诊"},{value:"surgery",label:"手术"},{value:"tnr",label:"TNR"}];
     this.setData({ track, categories, createCategory: categories[0].value,
-      columns: buildColumns(this.data.dates, this.data.rawAppointments, this.data.rawBlocks, track),
+      columns: buildColumns(this.data.dates, this.data.rawAppointments, this.data.rawBlocks, this.data.rawEarly, track),
       selected: null, createOpen: false });
   },
   openEvent(e) {
@@ -153,12 +173,25 @@ Page({
     const hour = Number(e.currentTarget.dataset.hour || 8);
     const createCategory = this.data.track === "beauty" ? "grooming" : "outpatient";
     const createTime = `${pad(hour)}:00`;
+    const date = e.currentTarget.dataset.date;
+    const marks = this.marksFor(date, this.data.createStore);
     this.setData(Object.assign({
-      createOpen: true, createStep: "choice", createDate: e.currentTarget.dataset.date,
+      createOpen: true, createStep: "choice", createDate: date,
       createTime, createService: "", createDuration: 30, createNotes: "",
       createCategory, createBeautySpecies: "",
-      customerQuery: "", customerResults: [], selectedCustomer: null, selectedPet: null
+      customerQuery: "", customerResults: [], selectedCustomer: null, selectedPet: null,
+      createDayOff: marks.dayOff, createEarly: marks.early, createMarkAllStore: marks.allStore
     }, this.createFloorPatch(this.data.createStore, createCategory, createTime)));
+  },
+  marksFor(date, store) {
+    const closures = (this.data.rawBlocks || []).filter((block) => block.date === date && markApplies(block, store));
+    const early = (this.data.rawEarly || []).filter((block) => block.date === date && markApplies(block, store));
+    const allStore = closures.some((block) => !block.store) || early.some((block) => !block.store);
+    return { dayOff: closures.length > 0, early: early.length > 0, allStore };
+  },
+  showWarning(title, content) {
+    if (!content) return;
+    wx.showModal({ title: title || "请注意", content, showCancel: false });
   },
   closeCreate() { if (!this.data.saving) this.setData({ createOpen: false, createStep: "choice" }); },
   backCreateChoice() { if (!this.data.saving) this.setData({ createStep: "choice" }); },
@@ -169,12 +202,63 @@ Page({
     if (!ok) return;
     this.setData({ saving: true });
     try {
-      await staffPost("/api/staff-miniapp/calendar/beauty-day-off", { date: this.data.createDate, store: this.data.createStore });
-      wx.showToast({ title: "已封锁美容预约", icon: "success" });
-      this.setData({ createOpen: false }); this.loadCalendar();
+      const result = await staffPost("/api/staff-miniapp/calendar/beauty-day-off", { date: this.data.createDate, store: this.data.createStore });
+      this.setData({ createOpen: false });
+      this.showWarning("已设美容师休息", result && result.warning);
+      this.loadCalendar();
     } catch (e) { wx.showModal({ title: "设置失败", content: (e && (e.detail || e.errMsg)) || "请稍后重试", showCancel: false }); }
     finally { this.setData({ saving: false }); }
   },
+  async createBeautyEarly() {
+    if (this.data.saving) return;
+    const ok = await new Promise((resolve) => wx.showModal({
+      title: "美容早班",
+      content: `${this.data.createDate} 设为早班。美容只能约 09:00–18:00，且服务须在 18:00 前结束。`,
+      success: (r) => resolve(r.confirm), fail: () => resolve(false)
+    }));
+    if (!ok) return;
+    this.setData({ saving: true });
+    try {
+      const result = await staffPost("/api/staff-miniapp/calendar/beauty-early-shift", { date: this.data.createDate, store: this.data.createStore });
+      this.setData({ createOpen: false });
+      this.showWarning(result && result.day_off_active ? "早班不生效" : "已设早班", result && result.warning);
+      this.loadCalendar();
+    } catch (e) { wx.showModal({ title: "设置失败", content: (e && (e.detail || e.errMsg)) || "请稍后重试", showCancel: false }); }
+    finally { this.setData({ saving: false }); }
+  },
+  async cancelBeautyMark(kind) {
+    if (this.data.saving) return;
+    const early = kind === "early_shift";
+    const allStore = this.data.createMarkAllStore && ((early && this.data.createEarly) || (!early && this.data.createDayOff));
+    if (allStore) {
+      const marks = this.marksFor(this.data.createDate, this.data.createStore);
+      const own = early
+        ? (this.data.rawEarly || []).some((block) => block.date === this.data.createDate && block.store && markApplies(block, this.data.createStore))
+        : (this.data.rawBlocks || []).some((block) => block.date === this.data.createDate && block.store && markApplies(block, this.data.createStore));
+      if (!own && marks.allStore) {
+        wx.showModal({ title: "请在电脑后台取消", content: "这是全部门店的设置，请在电脑后台日历里取消。", showCancel: false });
+        return;
+      }
+    }
+    const ok = await new Promise((resolve) => wx.showModal({
+      title: early ? "取消早班" : "取消美容师休息",
+      content: early
+        ? `取消 ${this.data.createDate} 的早班？取消后美容恢复 13:00–22:00。`
+        : `取消 ${this.data.createDate} 的美容师休息？取消后当天可以再约美容。`,
+      success: (r) => resolve(r.confirm), fail: () => resolve(false)
+    }));
+    if (!ok) return;
+    this.setData({ saving: true });
+    try {
+      await staffPost("/api/staff-miniapp/calendar/beauty-mark/cancel", { date: this.data.createDate, store: this.data.createStore, kind });
+      wx.showToast({ title: early ? "已取消早班" : "已取消休息", icon: "success" });
+      this.setData({ createOpen: false });
+      this.loadCalendar();
+    } catch (e) { wx.showModal({ title: "取消失败", content: (e && (e.detail || e.errMsg)) || "请稍后重试", showCancel: false }); }
+    finally { this.setData({ saving: false }); }
+  },
+  cancelBeautyDayOff() { this.cancelBeautyMark("day_off"); },
+  cancelBeautyEarly() { this.cancelBeautyMark("early_shift"); },
   tnrFloor(store, category) {
     if (category !== "tnr") return null;
     const hours = this.data.tnrHours || {};

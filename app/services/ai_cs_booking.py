@@ -474,22 +474,49 @@ def _capacity_service_name(kind: str, service_name: str) -> str:
     return f"{name}疫苗"
 
 
-def _window_for(kind: str, service_name: str) -> tuple[int, int, int]:
-    """返回 (最早开始分钟, 最晚开始分钟不含, 最少提前天数)。"""
+def _window_for(
+    kind: str,
+    service_name: str,
+    *,
+    db: Session | None = None,
+    store: str = "",
+    day: date | None = None,
+) -> tuple[int, int, int]:
+    """返回 (最早开始分钟, 窗口结束分钟, 最少提前天数)。
+
+    美容的结束分钟是「整段服务须在此前结束」，不是最晚开始。
+    早班当天换成 09:00–18:00，平日仍是 13:00–22:00。
+    """
     if kind == "surgery":
         return 11 * 60, 18 * 60, 1
     if kind == "beauty":
         main = _main()
+        if db is not None and store and day is not None:
+            start, end = main._beauty_window_minutes(db, store, day.isoformat())
+            return start, end, 0
         return main._BEAUTY_WORK_START, main._BEAUTY_WORK_END, 0
     return 10 * 60, 21 * 60, 0
 
 
-def _ensure_clock(kind: str, service_name: str, minutes: int, duration: int, day: date) -> None:
-    start, end, min_days = _window_for(kind, service_name)
+def _ensure_clock(
+    kind: str,
+    service_name: str,
+    minutes: int,
+    duration: int,
+    day: date,
+    *,
+    db: Session | None = None,
+    store: str = "",
+) -> None:
+    start, end, min_days = _window_for(kind, service_name, db=db, store=store, day=day)
     _check_horizon(day, min_days=min_days)
     if kind == "beauty":
         if minutes < start or minutes + duration > end:
-            raise AiCsError("outside_hours", "美容可约时间为 13:00–22:00，且服务须在 22:00 前结束。")
+            main = _main()
+            message = main.BEAUTY_EARLY_WINDOW_MESSAGE if start == main._BEAUTY_EARLY_START else (
+                "美容可约时间为 13:00–22:00，且服务须在 22:00 前结束。"
+            )
+            raise AiCsError("outside_hours", message)
     elif kind == "surgery":
         if minutes < start or minutes >= end:
             raise AiCsError("outside_hours", "绝育和手术的可约到院时间为 11:00–18:00。")
@@ -500,7 +527,13 @@ def _ensure_clock(kind: str, service_name: str, minutes: int, duration: int, day
         raise AiCsError("slot_passed", "该时段已过，请选择更晚的时间。")
 
 
-def _rules_payload(kind: str) -> dict:
+def _beauty_rules_window(db: Session, store: str, day: date) -> str:
+    main = _main()
+    start, end = main._beauty_window_minutes(db, store, day.isoformat())
+    return main._beauty_window_label(start, end)
+
+
+def _rules_payload(kind: str, window: str | None = None) -> dict:
     if kind == "surgery":
         return {
             "lead": "至少提前一天，不能预约当天",
@@ -511,7 +544,7 @@ def _rules_payload(kind: str) -> dict:
     if kind == "beauty":
         return {
             "lead": "可预约当天，没有最短提前时间",
-            "window": "13:00–22:00",
+            "window": window or "13:00–22:00",
             "horizon_days": HORIZON_DAYS,
             "arrival_note": "",
         }
@@ -653,7 +686,7 @@ def query_slots(
                 for group in groups
             ],
             "groups": groups,
-            "rules": _rules_payload(kind),
+            "rules": _rules_payload(kind, _beauty_rules_window(db, full_store, parsed_day) if kind == "beauty" else None),
             "warning": "；".join(warnings),
             "warnings": warnings,
             "late_penalty": LATE_PENALTY,
@@ -690,7 +723,7 @@ def query_slots(
         "capacity_units": main._capacity_units(category, capacity_name),
         "slots": slots,
         "slot_details": _slot_details(slots, duration),
-        "rules": _rules_payload(kind),
+        "rules": _rules_payload(kind, _beauty_rules_window(db, full_store, parsed_day) if kind == "beauty" else None),
         "arrival_note": SURGERY_ARRIVAL_NOTE if kind == "surgery" else "",
         "warning": "；".join(warnings),
         "warnings": warnings,
@@ -892,9 +925,9 @@ def book_appointments(db: Session, payload: dict) -> dict:
     first_duration = pet_rows[0]["duration"]
     if kind == "beauty" and len(pet_rows) > 1:
         total = sum(item["duration"] for item in pet_rows)
-        _ensure_clock(kind, pet_rows[0]["service"], minutes, total, day)
+        _ensure_clock(kind, pet_rows[0]["service"], minutes, total, day, db=db, store=full_store)
     else:
-        _ensure_clock(kind, pet_rows[0]["service"], minutes, first_duration, day)
+        _ensure_clock(kind, pet_rows[0]["service"], minutes, first_duration, day, db=db, store=full_store)
 
     created: list[Appointment] = []
     try:
@@ -1012,7 +1045,7 @@ def reschedule_appointment(db: Session, appointment_id: int, payload: dict) -> d
         if error:
             raise error
         warnings.extend(vaccine_warnings)
-    _ensure_clock(kind, service, minutes, duration, day)
+    _ensure_clock(kind, service, minutes, duration, day, db=db, store=store)
     try:
         with _booking_lock():
             _assert_segment_free(

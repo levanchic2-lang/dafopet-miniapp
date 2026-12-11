@@ -982,7 +982,12 @@ class InsuranceMaterialSnapshot(Base):
 
 
 class CalendarBlock(Base):
-    """日程封锁。start_time 与 end_time 都空表示全天；都有值表示当天的一段时间（如美容师请假）。"""
+    """日程封锁，或美容早班。
+
+    start_time 与 end_time 都空表示全天封锁；都有值表示当天的一段时间（如美容师请假）。
+    block_kind 为空是封锁。early_shift 是美容早班（09:00–18:00），不是封锁，
+    不能靠起止时间表达，否则会被当成挡住这一段。
+    """
     __tablename__ = "calendar_blocks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -994,6 +999,8 @@ class CalendarBlock(Base):
     # 空字符串 = 全天。两个都填且开始早于结束 = 只挡这一段。
     start_time: Mapped[str] = mapped_column(String(5), default="")
     end_time: Mapped[str] = mapped_column(String(5), default="")
+    # 空=封锁；early_shift=美容早班。早班不占用起止时间。
+    block_kind: Mapped[str] = mapped_column(String(20), default="", server_default="")
     notes: Mapped[str] = mapped_column(Text, default="")
     created_by: Mapped[str] = mapped_column(String(80), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

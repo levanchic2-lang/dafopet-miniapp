@@ -1741,14 +1741,33 @@ def _appt_track(category: str) -> str:
     return "other"
 
 
+# 空=现有封锁。early_shift=美容早班，和封锁存在同一张表，但读封锁时必须排除。
+_BLOCK_KIND_EARLY = "early_shift"
+BEAUTY_EARLY_WINDOW_MESSAGE = "当天为早班，美容只能约 09:00–18:00（须在 18:00 前结束）"
+BEAUTY_EARLY_REST_MESSAGE = "当天已设美容师休息，早班不生效"
+
+
+def _is_early_shift_block(block) -> bool:
+    return (getattr(block, "block_kind", None) or "").strip() == _BLOCK_KIND_EARLY
+
+
+def _closure_block_clause():
+    """早班不是封锁。NULL 与空字符串都是旧封锁。"""
+    return or_(
+        CalendarBlock.block_kind.is_(None),
+        CalendarBlock.block_kind != _BLOCK_KIND_EARLY,
+    )
+
+
 def _calendar_blocks_for(db: "Session", store: str, appointment_date: str):
-    """当天、该门店（含全部门店）的封锁。store 可传全名或短名。"""
+    """当天、该门店（含全部门店）的封锁。store 可传全名或短名。不含美容早班。"""
     if not appointment_date:
         return []
     store_short = _STORE_FULL_TO_SHORT.get(store, store)
     store_full = _STORE_SHORT_TO_FULL.get(store, store)
     return db.query(CalendarBlock).filter(
         CalendarBlock.block_date == appointment_date,
+        _closure_block_clause(),
         or_(
             CalendarBlock.store == store_short,
             CalendarBlock.store == store_full,
@@ -3366,9 +3385,11 @@ def _admin_appointment_redirect(
 
 
 # ── 美容时长估算 ──────────────────────────────────────────────────────────────
-# 美容师工作时间（分钟，从午夜起算）
+# 美容师工作时间（分钟，从午夜起算）。平日默认；早班当天另算。
 _BEAUTY_WORK_START = 13 * 60   # 13:00
 _BEAUTY_WORK_END   = 22 * 60   # 22:00
+_BEAUTY_EARLY_START = 9 * 60   # 09:00，早班
+_BEAUTY_EARLY_END   = 18 * 60  # 18:00，早班。整段服务须在此前结束
 _BEAUTY_SLOT_STEP  = 30        # 每 30 分钟一个可选时段
 
 # 附加项目额外占用分钟。数字表示固定加时；字典表示按体重/体型计算。
@@ -3769,7 +3790,7 @@ def _calc_beauty_duration(
 
 
 def _beauty_block_state(db: "Session", store: str, date_str: str) -> tuple[bool, list[tuple[int, int]]]:
-    """美容线封锁：全天，或若干 [start, end) 分钟区间。"""
+    """美容线封锁：全天，或若干 [start, end) 分钟区间。早班不在这里。"""
     full_day = False
     partial: list[tuple[int, int]] = []
     for block in _calendar_blocks_for(db, store, date_str):
@@ -3784,6 +3805,48 @@ def _beauty_block_state(db: "Session", store: str, date_str: str) -> tuple[bool,
     return full_day, partial
 
 
+def _has_beauty_early_shift(db: "Session", store: str, date_str: str) -> bool:
+    """该店当天有美容早班。store 空的早班对所有门店生效。全天休息不在这里判断。"""
+    if not date_str:
+        return False
+    store_short = _STORE_FULL_TO_SHORT.get(store, store)
+    store_full = _STORE_SHORT_TO_FULL.get(store, store)
+    row = db.query(CalendarBlock.id).filter(
+        CalendarBlock.block_date == date_str,
+        CalendarBlock.block_kind == _BLOCK_KIND_EARLY,
+        or_(
+            CalendarBlock.store == store_short,
+            CalendarBlock.store == store_full,
+            CalendarBlock.store == "",
+        ),
+    ).first()
+    return row is not None
+
+
+def _beauty_window_minutes(
+    db: "Session", store: str, date_str: str, *, day_off: bool | None = None,
+) -> tuple[int, int]:
+    """美容可约窗口（分钟）。全天休息优先，早班不生效，调用方会得到空档。
+
+    没设早班时保持 13:00–22:00。返回值是 [开始, 结束]，结束是服务必须结束的时刻。
+    """
+    if day_off is None:
+        day_off, _partial = _beauty_block_state(db, store, date_str)
+    if day_off:
+        return _BEAUTY_WORK_START, _BEAUTY_WORK_END
+    if _has_beauty_early_shift(db, store, date_str):
+        return _BEAUTY_EARLY_START, _BEAUTY_EARLY_END
+    return _BEAUTY_WORK_START, _BEAUTY_WORK_END
+
+
+def _minutes_clock(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _beauty_window_label(start: int, end: int) -> str:
+    return f"{_minutes_clock(start)}–{_minutes_clock(end)}"
+
+
 def _beauty_slots_for_date(
     db: "Session",
     store: str,
@@ -3796,10 +3859,12 @@ def _beauty_slots_for_date(
     返回指定日期门店美容师可接受的开始时间列表（HH:MM 字符串）。
     实现猫进烘干机时可并发做 ≤120min 犬洗护的规则（允许延伸到猫结束后）。
     全天封锁返回空；时段封锁只去掉重叠的开始时间。
+    早班当天窗口是 09:00–18:00，平日仍是 13:00–22:00。整段服务须在窗口结束前结束。
     """
     full_day, partial_blocks = _beauty_block_state(db, store, date_str)
     if full_day:
         return []
+    work_start, work_end = _beauty_window_minutes(db, store, date_str, day_off=False)
     _inactive = {AppointmentStatus.cancelled.value, AppointmentStatus.no_show.value}
     bookings = (
         db.query(Appointment)
@@ -3846,7 +3911,7 @@ def _beauty_slots_for_date(
 
     def _slot_ok(start: int) -> bool:
         end = start + new_duration
-        if start < _BEAUTY_WORK_START or end > _BEAUTY_WORK_END:
+        if start < work_start or end > work_end:
             return False
         # 犬类预约：不能与 dog_blocks 重叠
         for bs, be in dog_blocks:
@@ -3881,8 +3946,8 @@ def _beauty_slots_for_date(
         return [f"{int(only_start) // 60:02d}:{int(only_start) % 60:02d}"]
 
     slots = []
-    t = _BEAUTY_WORK_START
-    while t + new_duration <= _BEAUTY_WORK_END:
+    t = work_start
+    while t + new_duration <= work_end:
         if _slot_ok(t):
             slots.append(f"{t // 60:02d}:{t % 60:02d}")
         t += _BEAUTY_SLOT_STEP
@@ -3906,9 +3971,13 @@ def _beauty_group_starts(
     if any(minutes <= 0 for _, minutes in cleaned):
         return []
     total = sum(minutes for _, minutes in cleaned)
+    full_day, _partial = _beauty_block_state(db, store, date_str)
+    if full_day:
+        return []
+    work_start, work_end = _beauty_window_minutes(db, store, date_str, day_off=False)
     groups = []
-    cursor0 = _BEAUTY_WORK_START
-    while cursor0 + total <= _BEAUTY_WORK_END:
+    cursor0 = work_start
+    while cursor0 + total <= work_end:
         cursor = cursor0
         pieces = []
         ok = True
@@ -4054,6 +4123,39 @@ def _conflict_message(conflict: "Appointment") -> str:
     )
 
 
+def _check_beauty_work_window(
+    db: "Session",
+    store: str,
+    appointment_date: str,
+    appointment_time: str,
+    duration_minutes: int,
+    category: str,
+) -> str | None:
+    """早班当天，美容开始时间不能早于 09:00，整段服务必须在 18:00 前结束。
+
+    平日不拦手动填写的时间，可约列表仍是 13:00–22:00。
+    同一天有全天美容休息时休息优先，这里不报早班，交给封锁检查。
+    """
+    if _appt_track(category) != "beauty":
+        return None
+    clock = (appointment_time or "")[:5]
+    if not appointment_date or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", clock):
+        return None
+    day_off, _partial = _beauty_block_state(db, store, appointment_date)
+    if day_off:
+        return None
+    work_start, work_end = _beauty_window_minutes(db, store, appointment_date, day_off=False)
+    if (work_start, work_end) == (_BEAUTY_WORK_START, _BEAUTY_WORK_END):
+        return None
+    start_min = _time_to_minutes(clock)
+    duration = int(duration_minutes or 0)
+    if duration < 0:
+        duration = 0
+    if start_min < work_start or start_min + duration > work_end:
+        return BEAUTY_EARLY_WINDOW_MESSAGE
+    return None
+
+
 def _availability_errors(
     db: "Session",
     *,
@@ -4066,7 +4168,7 @@ def _availability_errors(
     exclude_id: int | None = None,
     capacity_service_name: str | None = None,
 ) -> list[str]:
-    """容量、日历封锁、时间冲突。美容的容量单位是 0，靠冲突检查保证一位美容师不双约。"""
+    """容量、日历封锁、美容早班窗口、时间冲突。美容的容量单位是 0，靠冲突检查保证一位美容师不双约。"""
     errors: list[str] = []
     block = _check_calendar_block(
         db, store, appointment_date, category,
@@ -4074,6 +4176,11 @@ def _availability_errors(
     )
     if block:
         errors.append(block)
+    window = _check_beauty_work_window(
+        db, store, appointment_date, appointment_time, duration_minutes, category,
+    )
+    if window:
+        errors.append(window)
     cap_name = service_name if capacity_service_name is None else capacity_service_name
     cap = _check_slot_capacity(
         db, store=store, appointment_date=appointment_date, appointment_time=appointment_time,
@@ -6694,27 +6801,7 @@ async def admin_appointment_create(
         time_err = _check_outpatient_time(str(fields["category"]), str(fields["appointment_time"]))
         if time_err:
             raise HTTPException(400, time_err)
-        # 全天封锁校验（按业务线：美容师休息只挡美容线）
-        block_err = _check_calendar_block(
-            db, str(fields["store"]), str(fields["appointment_date"]), str(fields["category"]),
-            appointment_time=str(fields["appointment_time"]),
-            duration_minutes=int(fields["duration_minutes"]),
-        )
-        if block_err:
-            raise HTTPException(400, block_err)
-        # 时段容量校验
-        cap_err = _check_slot_capacity(
-            db,
-            store=str(fields["store"]),
-            appointment_date=str(fields["appointment_date"]),
-            appointment_time=str(fields["appointment_time"]),
-            category=str(fields["category"]),
-            service_name=str(fields["service_name"]),
-        )
-        if cap_err:
-            raise HTTPException(400, cap_err)
-        # 时间冲突检测
-        conflict = _check_appointment_conflict(
+        avail_errors = _availability_errors(
             db,
             store=str(fields["store"]),
             appointment_date=str(fields["appointment_date"]),
@@ -6723,12 +6810,8 @@ async def admin_appointment_create(
             category=str(fields["category"]),
             service_name=str(fields["service_name"]),
         )
-        if conflict:
-            raise HTTPException(
-                400,
-                f"时间冲突：该门店 {conflict.appointment_date} {conflict.appointment_time} 已有预约"
-                f"（#{conflict.id} {conflict.customer_name}），请换一个时间段。",
-            )
+        if avail_errors:
+            raise HTTPException(400, avail_errors[0])
         _is_beauty = str(fields["category"]) in {"beauty", "grooming", "washcare"}
         _is_proxy_bool = bool(is_proxy and is_proxy.strip())
         _no_archive_bool = bool(no_archive and no_archive.strip())
@@ -10892,16 +10975,38 @@ async def api_staff_miniapp_calendar(
     bq = db.query(CalendarBlock).filter(
         CalendarBlock.block_date >= start_day.isoformat(),
         CalendarBlock.block_date <= end_day.isoformat(),
-        CalendarBlock.track == "beauty",
+        CalendarBlock.track.in_(["beauty", "all"]),
     )
     if store:
-        bq = bq.filter(or_(CalendarBlock.store == store, CalendarBlock.store == full_store))
-    blocks = bq.order_by(CalendarBlock.block_date, CalendarBlock.id).all()
+        # 空门店是全部门店封锁，以前漏掉，日历不显示「美容休」但实际生效。
+        bq = bq.filter(or_(
+            CalendarBlock.store == store,
+            CalendarBlock.store == full_store,
+            CalendarBlock.store == "",
+        ))
+    marks = bq.order_by(CalendarBlock.block_date, CalendarBlock.id).all()
+    closure_blocks = []
+    early_shifts = []
+    for b in marks:
+        item = {
+            "id": b.id,
+            "date": b.block_date,
+            "title": b.title or ("美容早班" if _is_early_shift_block(b) else "美容师休息"),
+            "store": b.store or "",
+            "track": (b.track or "all").strip() or "all",
+            "partial": _block_clock_window(b) is not None,
+            "kind": _BLOCK_KIND_EARLY if _is_early_shift_block(b) else "block",
+        }
+        if _is_early_shift_block(b):
+            early_shifts.append(item)
+        else:
+            closure_blocks.append(item)
     return {
         "ok": True, "start": start_day.isoformat(), "end": end_day.isoformat(),
         "dates": dates,
         "appointments": [_staff_appointment_payload(r, pet_map.get(r.pet_id)) for r in rows],
-        "blocks": [{"id": b.id, "date": b.block_date, "title": b.title or "美容师休息"} for b in blocks],
+        "blocks": closure_blocks,
+        "early_shifts": early_shifts,
         "stores": [{"value": full, "label": _STORE_FULL_TO_SHORT.get(full, full)} for full in _CLINIC_STORES],
         "fixed_store": full_store or "",
         "tnr_hours": _tnr_hours_public(),
@@ -11042,6 +11147,14 @@ async def api_staff_miniapp_appointment_service(
         row.category, service_name = _normalize_staff_beauty_service(
             pet, row.category or "", service_name,
         )
+    if (row.category or "") in _BEAUTY_TRACK and int(duration or 0) != int(row.duration_minutes or 0):
+        avail_errors = _availability_errors(
+            db, store=row.store or "", appointment_date=row.appointment_date or "",
+            appointment_time=row.appointment_time or "", duration_minutes=int(duration or 0),
+            category=row.category or "", service_name=service_name, exclude_id=row.id,
+        )
+        if avail_errors:
+            raise HTTPException(400, avail_errors[0])
     row.service_name, row.duration_minutes, row.notes = service_name, duration, notes
     row.updated_at = datetime.utcnow()
     db.add(AuditLog(
@@ -11135,24 +11248,17 @@ def _staff_prepare_appointment_write(
                                appointment_time=fields["appointment_time"], phone=""),
         _check_duplicate_application_appointment(db, related_id),
         _check_outpatient_time(fields["category"], fields["appointment_time"]),
-        _check_calendar_block(
-            db, fields["store"], fields["appointment_date"], fields["category"],
-            appointment_time=fields["appointment_time"], duration_minutes=int(fields["duration_minutes"] or 0),
-        ),
-        _check_slot_capacity(db, store=fields["store"], appointment_date=fields["appointment_date"],
-                             appointment_time=fields["appointment_time"], category=fields["category"],
-                             service_name=fields["service_name"]),
     ]
     error = next((message for message in checks if message), None)
     if error:
         raise HTTPException(400, error)
-    conflict = _check_appointment_conflict(
+    avail_errors = _availability_errors(
         db, store=fields["store"], appointment_date=fields["appointment_date"],
-        appointment_time=fields["appointment_time"], duration_minutes=fields["duration_minutes"],
+        appointment_time=fields["appointment_time"], duration_minutes=int(fields["duration_minutes"] or 0),
         category=fields["category"], service_name=fields["service_name"],
     )
-    if conflict:
-        raise HTTPException(400, f"时间冲突：{conflict.appointment_time} 已有预约（{conflict.pet_name or conflict.customer_name}）")
+    if avail_errors:
+        raise HTTPException(400, avail_errors[0])
     return fields, customer, pet, related_id
 
 
@@ -11198,28 +11304,213 @@ async def api_staff_miniapp_appointment_create(
     return {"ok": True, "appointment": _staff_appointment_payload(row, pet)}
 
 
+def _parse_mark_date(raw: str) -> str:
+    block_date = str(raw or "").strip()[:20]
+    try:
+        datetime.strptime(block_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "日期格式不正确")
+    return block_date
+
+
+def _active_beauty_appointments(db: Session, store_short: str, date_str: str) -> list:
+    """未取消、未爽约的美容预约。store_short 空表示全部门店。不含电话。"""
+    query = db.query(Appointment).filter(
+        Appointment.appointment_date == date_str,
+        Appointment.category.in_(tuple(_BEAUTY_TRACK)),
+        Appointment.status.notin_([
+            AppointmentStatus.cancelled.value,
+            AppointmentStatus.no_show.value,
+        ]),
+    )
+    if store_short:
+        full = _STORE_SHORT_TO_FULL.get(store_short, store_short)
+        query = query.filter(or_(Appointment.store == store_short, Appointment.store == full))
+    return query.order_by(Appointment.appointment_time, Appointment.id).all()
+
+
+def _appointment_clock_end(row) -> str:
+    try:
+        start = _time_to_minutes((row.appointment_time or "")[:5])
+    except Exception:
+        return ""
+    end = start + max(0, int(row.duration_minutes or 0))
+    return _minutes_clock(end % (24 * 60))
+
+
+def _appointment_brief(row) -> dict:
+    return {
+        "id": row.id,
+        "time": (row.appointment_time or "")[:5],
+        "end": _appointment_clock_end(row),
+        "duration_minutes": int(row.duration_minutes or 0),
+        "pet_name": row.pet_name or "",
+        "service_name": row.service_name or "",
+        "store": _STORE_FULL_TO_SHORT.get(row.store or "", row.store or ""),
+    }
+
+
+def _outside_early_window(row) -> bool:
+    try:
+        start = _time_to_minutes((row.appointment_time or "")[:5])
+    except Exception:
+        return True
+    duration = max(0, int(row.duration_minutes or 0))
+    return start < _BEAUTY_EARLY_START or start + duration > _BEAUTY_EARLY_END
+
+
+def _format_appt_warning(rows, lead: str) -> str:
+    shown = list(rows)[:12]
+    parts = []
+    for row in shown:
+        brief = _appointment_brief(row)
+        parts.append(
+            f"#{brief['id']} {brief['store']} {brief['time']}–{brief['end']} "
+            f"{brief['pet_name']} {brief['service_name']}".strip()
+        )
+    text = lead + "；".join(parts)
+    extra = len(list(rows)) - len(shown)
+    if extra > 0:
+        text += f"；另有 {extra} 条"
+    return text
+
+
+def _full_day_beauty_closures(db: Session, date_str: str) -> list:
+    rows = db.query(CalendarBlock).filter(
+        CalendarBlock.block_date == date_str,
+        _closure_block_clause(),
+    ).all()
+    found = []
+    for row in rows:
+        track = (row.track or "all").strip() or "all"
+        if track not in ("beauty", "all"):
+            continue
+        if _block_clock_window(row) is not None:
+            continue
+        found.append(row)
+    return found
+
+
+def _early_shift_suppressed_stores(db: Session, store_short: str, date_str: str) -> list[str]:
+    """早班被全天休息盖住的门店。全部门店休息时返回 ['全部门店']。"""
+    blocks = _full_day_beauty_closures(db, date_str)
+    if any(not (row.store or "").strip() for row in blocks):
+        return ["全部门店"]
+    names: list[str] = []
+    for row in blocks:
+        short = _STORE_FULL_TO_SHORT.get((row.store or "").strip(), (row.store or "").strip())
+        if short and short not in names:
+            names.append(short)
+    if store_short:
+        return [store_short] if store_short in names else []
+    return names
+
+
+def _day_off_mark_payload(db: Session, store_short: str, date_str: str) -> dict:
+    rows = _active_beauty_appointments(db, store_short, date_str)
+    warning = ""
+    if rows:
+        warning = _format_appt_warning(rows, "当天已有美容预约，不会自动取消或改约：")
+    return {
+        "warning": warning,
+        "affected_appointments": [_appointment_brief(row) for row in rows],
+    }
+
+
+def _early_shift_mark_payload(db: Session, store_short: str, date_str: str) -> dict:
+    parts: list[str] = []
+    suppressed = _early_shift_suppressed_stores(db, store_short, date_str)
+    covers_target = bool(suppressed) and (
+        (not store_short and suppressed == ["全部门店"])
+        or (bool(store_short) and (suppressed == ["全部门店"] or store_short in suppressed))
+    )
+    if covers_target:
+        parts.append(BEAUTY_EARLY_REST_MESSAGE)
+    elif suppressed:
+        parts.append(f"{'、'.join(suppressed)}当天已设美容师休息，该店早班不生效")
+    outside = [
+        row for row in _active_beauty_appointments(db, store_short, date_str)
+        if _outside_early_window(row)
+    ]
+    if outside:
+        parts.append(_format_appt_warning(
+            outside,
+            "以下美容预约不在 09:00–18:00 内（须在 18:00 前结束），不会自动取消或改约：",
+        ))
+    return {
+        "warning": "。".join(part for part in parts if part),
+        "affected_appointments": [_appointment_brief(row) for row in outside],
+        "day_off_active": covers_target,
+    }
+
+
+def _find_early_shift(db: Session, store_short: str, date_str: str):
+    """本店或全部门店已有的早班。别的店的早班不算。"""
+    query = db.query(CalendarBlock).filter(
+        CalendarBlock.block_date == date_str,
+        CalendarBlock.block_kind == _BLOCK_KIND_EARLY,
+    )
+    if store_short:
+        full = _STORE_SHORT_TO_FULL.get(store_short, store_short)
+        query = query.filter(or_(
+            CalendarBlock.store == store_short,
+            CalendarBlock.store == full,
+            CalendarBlock.store == "",
+        ))
+    else:
+        query = query.filter(CalendarBlock.store == "")
+    return query.order_by(CalendarBlock.id).first()
+
+
+def _create_beauty_early_shift(
+    db: Session, *, store_short: str, date_str: str, notes: str, created_by: str,
+) -> tuple:
+    existing = _find_early_shift(db, store_short, date_str)
+    if existing is not None:
+        return existing, True
+    block = CalendarBlock(
+        title="美容早班",
+        block_date=date_str,
+        store=store_short,
+        track="beauty",
+        start_time="",
+        end_time="",
+        block_kind=_BLOCK_KIND_EARLY,
+        notes=(notes or "")[:500],
+        created_by=(created_by or "")[:80],
+    )
+    db.add(block)
+    db.flush()
+    return block, False
+
+
+def _staff_mark_store(user: AdminUser, requested: str) -> tuple[str, str]:
+    full_store = _staff_selected_store(user, requested)
+    short_store = _STORE_FULL_TO_SHORT.get(full_store, full_store)
+    return full_store, short_store
+
+
 @app.post("/api/staff-miniapp/calendar/beauty-day-off")
 async def api_staff_miniapp_beauty_day_off(
     request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
 ):
     user = _staff_miniapp_user(request, db)
-    block_date = str((payload or {}).get("date") or "").strip()[:20]
-    try:
-        datetime.strptime(block_date, "%Y-%m-%d")
-    except ValueError:
-        raise HTTPException(400, "日期格式不正确")
-    full_store = _staff_selected_store(user, str((payload or {}).get("store") or ""))
-    short_store = _STORE_FULL_TO_SHORT.get(full_store, full_store)
+    block_date = _parse_mark_date((payload or {}).get("date"))
+    _full_store, short_store = _staff_mark_store(user, str((payload or {}).get("store") or ""))
+    full_store = _STORE_SHORT_TO_FULL.get(short_store, short_store)
     existing = db.query(CalendarBlock).filter(
         CalendarBlock.block_date == block_date,
         CalendarBlock.store.in_([short_store, full_store]),
         CalendarBlock.track == "beauty",
+        _closure_block_clause(),
     ).first()
+    notice = _day_off_mark_payload(db, short_store, block_date)
     if existing:
-        return {"ok": True, "id": existing.id, "already_exists": True}
+        return {"ok": True, "id": existing.id, "already_exists": True, **notice}
     block = CalendarBlock(
         title="美容师休息", block_date=block_date, store=short_store,
-        track="beauty", notes="员工小程序设置", created_by=(user.username or "")[:80],
+        track="beauty", block_kind="", notes="员工小程序设置",
+        created_by=(user.username or "")[:80],
     )
     db.add(block)
     db.flush()
@@ -11228,7 +11519,82 @@ async def api_staff_miniapp_beauty_day_off(
         detail=json.dumps({"block_id": block.id, "date": block_date, "store": short_store}, ensure_ascii=False),
     ))
     db.commit()
-    return {"ok": True, "id": block.id}
+    return {"ok": True, "id": block.id, "already_exists": False, **notice}
+
+
+@app.post("/api/staff-miniapp/calendar/beauty-early-shift")
+async def api_staff_miniapp_beauty_early_shift(
+    request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    user = _staff_miniapp_user(request, db)
+    block_date = _parse_mark_date((payload or {}).get("date"))
+    _full_store, short_store = _staff_mark_store(user, str((payload or {}).get("store") or ""))
+    block, already = _create_beauty_early_shift(
+        db, store_short=short_store, date_str=block_date,
+        notes="员工小程序设置", created_by=user.username or "",
+    )
+    notice = _early_shift_mark_payload(db, short_store, block_date)
+    if not already:
+        db.add(AuditLog(
+            action="staff_miniapp_beauty_early_shift", actor=(user.username or "")[:80],
+            detail=json.dumps({
+                "block_id": block.id, "date": block_date, "store": short_store,
+                "day_off_active": notice["day_off_active"],
+            }, ensure_ascii=False),
+        ))
+    db.commit()
+    return {"ok": True, "id": block.id, "already_exists": already, **notice}
+
+
+@app.post("/api/staff-miniapp/calendar/beauty-mark/cancel")
+async def api_staff_miniapp_beauty_mark_cancel(
+    request: Request, payload: dict = Body(...), db: Session = Depends(get_db),
+):
+    """取消本店的美容师休息或早班。全部门店的记录留给电脑后台，避免一个店取消掉全店。"""
+    user = _staff_miniapp_user(request, db)
+    block_date = _parse_mark_date((payload or {}).get("date"))
+    kind = str((payload or {}).get("kind") or "").strip()
+    if kind not in ("day_off", "early_shift"):
+        raise HTTPException(400, "请选择要取消的是休息还是早班")
+    _full_store, short_store = _staff_mark_store(user, str((payload or {}).get("store") or ""))
+    full_store = _STORE_SHORT_TO_FULL.get(short_store, short_store)
+    rows = db.query(CalendarBlock).filter(
+        CalendarBlock.block_date == block_date,
+        CalendarBlock.store.in_([short_store, full_store]),
+    ).all()
+    if kind == "early_shift":
+        targets = [row for row in rows if _is_early_shift_block(row)]
+    else:
+        targets = [
+            row for row in rows
+            if not _is_early_shift_block(row) and (row.track or "all").strip() in ("beauty", "all")
+        ]
+    if not targets:
+        covers = db.query(CalendarBlock).filter(
+            CalendarBlock.block_date == block_date,
+            CalendarBlock.store == "",
+        ).all()
+        if kind == "early_shift":
+            covers = [row for row in covers if _is_early_shift_block(row)]
+        else:
+            covers = [
+                row for row in covers
+                if not _is_early_shift_block(row) and (row.track or "all").strip() in ("beauty", "all")
+            ]
+        if covers:
+            raise HTTPException(400, "这是全部门店的设置，请在电脑后台日历里取消")
+        raise HTTPException(404, "没有可取消的设置")
+    cancelled = [row.id for row in targets]
+    for row in targets:
+        db.delete(row)
+    db.add(AuditLog(
+        action="staff_miniapp_beauty_mark_cancel", actor=(user.username or "")[:80],
+        detail=json.dumps({
+            "kind": kind, "date": block_date, "store": short_store, "block_ids": cancelled,
+        }, ensure_ascii=False),
+    ))
+    db.commit()
+    return {"ok": True, "cancelled": cancelled}
 
 
 def _staff_tnr_application(db: Session, user: AdminUser, app_id: int) -> Application:
@@ -11662,11 +12028,22 @@ async def api_beauty_slots(
         dur_display = f"{h}小时"
 
     slots: list[str] = []
+    work_window = {
+        "start": "13:00", "end": "22:00", "early_shift": False, "day_off": False,
+    }
     if date and store:
         try:
             datetime.strptime(date, "%Y-%m-%d")
+            full_day, _partial = _beauty_block_state(db, store, date)
+            start_min, end_min = _beauty_window_minutes(db, store, date, day_off=full_day)
+            work_window = {
+                "start": _minutes_clock(start_min),
+                "end": _minutes_clock(end_min),
+                "early_shift": (not full_day) and start_min == _BEAUTY_EARLY_START,
+                "day_off": full_day,
+            }
             # 当天美容线被封锁（美容师休息 / 全店封锁）→ 无可约时段
-            if _check_calendar_block(db, store, date, "beauty"):
+            if full_day or _check_calendar_block(db, store, date, "beauty"):
                 slots = []
             else:
                 slots = _beauty_slots_for_date(db, store, date, service_name, duration)
@@ -11677,6 +12054,7 @@ async def api_beauty_slots(
         "duration_minutes": duration,
         "duration_display": dur_display,
         "pet_size": resolved_size,
+        "work_window": work_window,
         "available_slots":  slots,
         "addon_extra_minutes": dict(_BEAUTY_ADDON_EXTRA_MINUTES),
         "disclaimer": (
@@ -11899,31 +12277,11 @@ async def api_appointments_create(payload: dict = Body(...), db: Session = Depen
     dup_err = _check_duplicate_application_appointment(db, related_id)
     if dup_err:
         raise HTTPException(400, dup_err)
-    # 时段容量校验
     # 门诊时间限制校验
     time_err = _check_outpatient_time(str(fields["category"]), str(fields["appointment_time"]))
     if time_err:
         raise HTTPException(400, time_err)
-    # 全天封锁校验（按业务线：美容师休息只挡美容线）
-    block_err = _check_calendar_block(
-        db, str(fields["store"]), str(fields["appointment_date"]), str(fields["category"]),
-        appointment_time=str(fields["appointment_time"]),
-        duration_minutes=int(fields["duration_minutes"]),
-    )
-    if block_err:
-        raise HTTPException(400, block_err)
-    cap_err = _check_slot_capacity(
-        db,
-        store=str(fields["store"]),
-        appointment_date=str(fields["appointment_date"]),
-        appointment_time=str(fields["appointment_time"]),
-        category=str(fields["category"]),
-        service_name=str(fields["service_name"]),
-    )
-    if cap_err:
-        raise HTTPException(400, cap_err)
-    # 时间冲突检测
-    conflict = _check_appointment_conflict(
+    avail_errors = _availability_errors(
         db,
         store=str(fields["store"]),
         appointment_date=str(fields["appointment_date"]),
@@ -11932,12 +12290,8 @@ async def api_appointments_create(payload: dict = Body(...), db: Session = Depen
         category=str(fields["category"]),
         service_name=str(fields.get("service_name") or ""),
     )
-    if conflict:
-        raise HTTPException(
-            400,
-            f"时间冲突：该门店 {conflict.appointment_date} {conflict.appointment_time} 已有预约"
-            f"（#{conflict.id} {conflict.customer_name}），请换一个时间段。",
-        )
+    if avail_errors:
+        raise HTTPException(400, avail_errors[0])
     _is_beauty_api = str(fields["category"]) == AppointmentCategory.beauty.value
     _pet_size_raw    = ((payload or {}).get("pet_size", "") or "").strip()
     _coat_length_raw = ((payload or {}).get("coat_length", "") or "").strip()
@@ -12206,15 +12560,16 @@ async def api_wechat_appointment_update(
     if tnr_err:
         raise HTTPException(400, tnr_err)
 
-    # 若日期、时间或门店有变，重新做容量检查（exclude 自身，避免自我碰撞）
+    # 日期、时间或门店有变时重做公共校验（封锁、早班窗口、容量、冲突）
     if new_date != row.appointment_date or new_time != row.appointment_time or new_store != (row.store or ""):
-        err = _check_slot_capacity(
-            db, new_store, new_date, new_time,
-            row.category, row.service_name or "",
+        dur = int(row.duration_minutes or 0) or 30
+        avail_errors = _availability_errors(
+            db, store=new_store, appointment_date=new_date, appointment_time=new_time,
+            duration_minutes=dur, category=row.category or "", service_name=row.service_name or "",
             exclude_id=appointment_id,
         )
-        if err:
-            raise HTTPException(400, err)
+        if avail_errors:
+            raise HTTPException(400, avail_errors[0])
 
     old_slot = (row.appointment_date, row.appointment_time, row.store or "")
     row.appointment_date = new_date
@@ -38295,13 +38650,14 @@ async def api_calendar_events(
     block_list = [{
         "id":    b.id,
         "type":  "block",
-        "title": b.title,
+        "title": "美容早班" if _is_early_shift_block(b) else b.title,
         "date":  b.block_date,
         "store": b.store,
         "track": (b.track or "all"),
         "notes": b.notes,
         "start_time": (b.start_time or "")[:5],
         "end_time": (b.end_time or "")[:5],
+        "block_kind": _BLOCK_KIND_EARLY if _is_early_shift_block(b) else "",
     } for b in blocks]
 
     return {"appointments": appt_list, "blocks": block_list}
@@ -38320,6 +38676,27 @@ async def api_calendar_block_create(request: Request, db: Session = Depends(get_
     _track = str(body.get("track", "all")).strip()
     if _track not in ("beauty", "medical", "all"):
         _track = "all"
+    block_kind = str(body.get("block_kind", "") or "").strip()
+    if block_kind == _BLOCK_KIND_EARLY:
+        try:
+            block_date = _parse_mark_date(body.get("date"))
+        except HTTPException as exc:
+            return {"ok": False, "error": str(exc.detail)}
+        block, already = _create_beauty_early_shift(
+            db,
+            store_short=block_store,
+            date_str=block_date,
+            notes=str(body.get("notes", "") or "").strip(),
+            created_by=request.session.get("admin_username", "") or "",
+        )
+        notice = _early_shift_mark_payload(db, block_store, block_date)
+        if not already:
+            _audit(db, request, "calendar_beauty_early_shift", detail={
+                "block_id": block.id, "date": block_date, "store": block_store,
+                "day_off_active": notice["day_off_active"],
+            })
+        db.commit()
+        return {"ok": True, "id": block.id, "already_exists": already, **notice}
     start_time = str(body.get("start_time", "") or "").strip()[:5]
     end_time = str(body.get("end_time", "") or "").strip()[:5]
     if start_time or end_time:
@@ -38342,9 +38719,13 @@ async def api_calendar_block_create(request: Request, db: Session = Depends(get_
         created_by=request.session.get("admin_username", ""),
     )
     db.add(block)
+    db.flush()
+    notice = {"warning": "", "affected_appointments": []}
+    if not start_time and not end_time and _track in ("beauty", "all"):
+        notice = _day_off_mark_payload(db, block_store, block.block_date)
     db.commit()
     db.refresh(block)
-    return {"ok": True, "id": block.id}
+    return {"ok": True, "id": block.id, **notice}
 
 
 @app.post("/api/calendar/blocks/{block_id}/delete")
@@ -38535,6 +38916,15 @@ async def api_calendar_appt_edit_service(appt_id: int, request: Request, db: Ses
         )
         if tnr_err:
             return {"ok": False, "error": tnr_err}
+
+    if _appt_track(target_cat) == "beauty" and int(new_dur or 0) != int(row.duration_minutes or 0):
+        avail_errors = _availability_errors(
+            db, store=row.store or "", appointment_date=row.appointment_date or "",
+            appointment_time=row.appointment_time or "", duration_minutes=int(new_dur or 0),
+            category=target_cat, service_name=new_service, exclude_id=row.id,
+        )
+        if avail_errors:
+            return {"ok": False, "error": avail_errors[0]}
 
     old = {"category": row.category, "service_name": row.service_name, "duration": row.duration_minutes}
     row.category = target_cat
@@ -44000,13 +44390,7 @@ async def m_appointment_edit_save(
     target_service = (new_service_name or "").strip() or a.service_name
     target_notes = (new_notes or "").strip()
 
-    # 校验链（与桌面 create/reschedule 同源）
-    blk_err = _check_calendar_block(
-        db, target_store, new_date, target_category,
-        appointment_time=new_time, duration_minutes=int(target_duration or 0),
-    )
-    if blk_err:
-        return _bad(blk_err)
+    # 校验链（与桌面 create/reschedule 同源）。时刻和时长都没变时不重拦，避免改备注被早班窗口挡住。
     tnr_err = _check_tnr_constraints(
         db, category=target_category, store=target_store,
         appointment_date=new_date, appointment_time=new_time, phone="", exclude_id=appt_id)
@@ -44015,18 +44399,20 @@ async def m_appointment_edit_save(
     time_err = _check_outpatient_time(target_category, new_time)
     if time_err:
         return _bad(time_err)
-    cap_err = _check_slot_capacity(
-        db, store=target_store, appointment_date=new_date, appointment_time=new_time,
-        category=target_category, service_name=target_service, exclude_id=appt_id)
-    if cap_err:
-        return _bad(cap_err)
-    conflict = _check_appointment_conflict(
-        db, store=target_store, appointment_date=new_date, appointment_time=new_time,
-        duration_minutes=target_duration, exclude_id=appt_id,
-        category=target_category, service_name=target_service)
-    if conflict:
-        return _bad(f"时间冲突：{conflict.appointment_date} {conflict.appointment_time} 已有预约"
-                    f"（#{conflict.id} {conflict.customer_name}），请换时段")
+    same_slot = (
+        target_store == (a.store or "")
+        and new_date == (a.appointment_date or "")
+        and new_time[:5] == (a.appointment_time or "")[:5]
+        and int(target_duration or 0) == int(a.duration_minutes or 0)
+    )
+    if not same_slot:
+        avail_errors = _availability_errors(
+            db, store=target_store, appointment_date=new_date, appointment_time=new_time,
+            duration_minutes=int(target_duration or 0), category=target_category,
+            service_name=target_service or "", exclude_id=appt_id,
+        )
+        if avail_errors:
+            return _bad(avail_errors[0])
 
     old = {"store": a.store, "date": a.appointment_date, "time": a.appointment_time,
            "duration": a.duration_minutes, "category": a.category, "service": a.service_name}
@@ -44137,13 +44523,15 @@ async def m_calendar(
     block_buckets: dict[str, list] = {}
     _track_zh = {"beauty": "美容", "medical": "医疗", "all": "全部"}
     for blk in blk_q.all():
-        block_title = blk.title or "全天封锁"
-        if (blk.start_time or "").strip() and (blk.end_time or "").strip():
+        is_early = _is_early_shift_block(blk)
+        block_title = "美容早班 09:00–18:00" if is_early else (blk.title or "全天封锁")
+        if not is_early and (blk.start_time or "").strip() and (blk.end_time or "").strip():
             block_title = f"{block_title} {(blk.start_time or '')[:5]}-{(blk.end_time or '')[:5]}"
         block_buckets.setdefault(blk.block_date or "", []).append({
             "title": block_title,
             "track": (blk.track or "all").strip() or "all",
             "track_zh": _track_zh.get((blk.track or "all").strip() or "all", "全部"),
+            "kind": _BLOCK_KIND_EARLY if is_early else "block",
         })
 
     # 生成 6 周 × 7 天的网格（多出来的前后补灰）
@@ -44158,13 +44546,16 @@ async def m_calendar(
         iso = d.isoformat()
         in_month = (d.month == mm and d.year == yy)
         b = day_buckets.get(iso, None)
+        day_blocks = block_buckets.get(iso, [])
         cells.append({
             "iso": iso,
             "day": d.day,
             "in_month": in_month,
             "is_today": iso == today_iso,
             "bucket": b,
-            "blocks": block_buckets.get(iso, []),
+            "blocks": day_blocks,
+            "has_closure": any(item.get("kind") != _BLOCK_KIND_EARLY for item in day_blocks),
+            "has_early": any(item.get("kind") == _BLOCK_KIND_EARLY for item in day_blocks),
         })
         if i >= 35 and d.month != mm:
             # 第 6 周如果全在下个月，可剪掉。这里保留以稳定 6 周高度。
