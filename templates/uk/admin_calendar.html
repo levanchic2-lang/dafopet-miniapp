@@ -116,17 +116,44 @@
   /* 改约 modal */
   .cal-modal-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:1100; align-items:center; justify-content:center; }
   .cal-modal-overlay.visible { display:flex; }
-  .cal-modal { background:var(--paper); border:0.5px solid var(--ink); padding:1.25rem; width:360px; max-width:95vw; }
+  .cal-modal { background:var(--paper); border:0.5px solid var(--ink); padding:1.25rem; width:360px; max-width:95vw; box-sizing:border-box; }
   .cal-modal h3 { margin:0 0 0.85rem; font-size:1rem; }
   .cal-modal label { font-size:0.82rem; color:var(--ink-3); display:block; margin-bottom:0.2rem; }
-  .cal-modal input { width:100%; margin-bottom:0.65rem; }
-  .cal-modal .modal-btns { display:flex; gap:0.5rem; margin-top:0.5rem; }
+  .cal-modal input { width:100%; margin-bottom:0.65rem; box-sizing:border-box; max-width:100%; min-width:0; }
+  .cal-modal select, .cal-modal textarea { box-sizing:border-box; max-width:100%; min-width:0; }
+  .cal-modal .modal-btns { display:flex; gap:0.5rem; margin-top:0.5rem; flex-wrap:wrap; }
 
-  /* 新建选择 modal */
-  .create-choice { display:flex; gap:0.6rem; margin:0.75rem 0; }
-  .create-choice-btn { flex:1; padding:0.85rem 0.4rem; border:0.5px solid var(--hair); cursor:pointer; text-align:center; background:var(--paper); color:var(--ink); font-size:0.85rem; line-height:1.4; white-space:nowrap; }
+  /* 新建选择：三项上下排列，各占满弹窗宽度。
+     横排加 white-space:nowrap 时，「早班」说明的最小宽度会把第三项顶出 360px 白框。 */
+  .create-choice {
+    display:flex; flex-direction:column; align-items:stretch;
+    gap:0.6rem; margin:0.75rem 0; width:100%; min-width:0; max-width:100%;
+  }
+  .create-choice-btn {
+    flex:0 0 auto; width:100%; max-width:100%; min-width:0; box-sizing:border-box;
+    padding:0.85rem 0.75rem; border:0.5px solid var(--hair); cursor:pointer;
+    text-align:center; background:var(--paper); color:var(--ink);
+    font-size:0.85rem; line-height:1.45; white-space:normal; overflow-wrap:break-word;
+  }
   .create-choice-btn:hover { background:var(--bg); border-color:var(--ink); }
   .create-choice-btn .icon { font-size:1.5rem; display:block; margin-bottom:0.25rem; }
+  .create-choice-btn small { display:block; margin-top:0.2rem; white-space:normal; overflow-wrap:break-word; line-height:1.45; }
+
+  /* 选择层和早班/休息表单都留在白框内。
+     弹窗是 flex 子项，默认 min-width/min-height:auto 会压过 max-*，
+     矮窗口或窄屏时把框撑出屏幕。这里压到 0，让最大尺寸生效，多出来的在框内滚动。 */
+  #create-modal.cal-modal-overlay { padding:12px; box-sizing:border-box; }
+  #create-modal .cal-modal {
+    width:min(360px, 100%);
+    max-width:100%;
+    max-height:100%;
+    min-width:0;
+    min-height:0;
+    overflow-x:hidden;
+    overflow-y:auto;
+  }
+  #create-modal #block-form,
+  #create-modal #early-note { min-width:0; max-width:100%; overflow-wrap:break-word; }
 
   /* 修复 cal-modal 关闭按钮 + 标题分割线 */
   body .cal-modal h3 {
@@ -252,7 +279,8 @@
     font-family: var(--font-serif); font-size: 10.5pt;
     border: 0.5px solid var(--hair) !important; border-radius: 0 !important;
     background: var(--paper); color: var(--ink); outline: 0;
-    padding: 8px 12px !important; width: 100%; box-sizing: border-box;
+    padding: 8px 12px !important; width: 100%; max-width: 100%; min-width: 0;
+    box-sizing: border-box;
   }
   body .cal-modal .btn {
     background: var(--ink); color: var(--paper); border: 0; border-radius: 0;
@@ -267,6 +295,8 @@
     background: var(--paper) !important; border: 0.5px solid var(--hair) !important;
     border-radius: 0 !important; padding: 16px !important;
     font-family: var(--font-serif); letter-spacing: 1px;
+    box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0;
+    white-space: normal;
   }
   body .create-choice-btn:hover {
     background: var(--bg) !important; border-color: var(--ink) !important;
