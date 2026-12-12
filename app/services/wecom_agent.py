@@ -65,6 +65,7 @@ _SYSTEM_PROMPT = """你是大风动物医院的语音助手。员工通过企业
 - 时间必须是 HH:MM 24 小时制；门诊只能 10:00-21:00。TNR 默认 11:00-18:00；东环店 TNR 只能从 13:00 开始（到 18:00 前），横岗店仍是 11:00-18:00
 - 门店：员工已绑定门店时不需要问；超管必须明确指定「东环店」或「横岗店」
 - 美容（beauty）必须让用户说出具体服务项（洗澡 / 造型 / 剪指甲...），不能默认
+- 美容平日 13:00–22:00，整段服务须在 22:00 前结束。若工具返回「当天为早班」，当天只能约 09:00–18:00，且须在 18:00 前结束。同一天美容师休息则整天不可约。
 - 信息不全时先问清楚，不要瞎填
 
 【检查单规则（create_exam_order）】
@@ -344,7 +345,7 @@ def tool_create_appointment(
     # 跑系统已有的所有校验（保持后台 / agent 一致）
     from app.main import (
         _assert_appointment_fields, _check_tnr_constraints,
-        _check_outpatient_time, _check_slot_capacity, _check_appointment_conflict,
+        _check_outpatient_time, _availability_errors,
     )
     try:
         _assert_appointment_fields(
@@ -368,19 +369,13 @@ def tool_create_appointment(
     err = _check_outpatient_time(category, appointment_time)
     if err:
         return f"❌ {err}"
-    err = _check_slot_capacity(
-        db, store=store_full, appointment_date=appointment_date,
-        appointment_time=appointment_time, category=category, service_name=service_name,
-    )
-    if err:
-        return f"❌ {err}"
-    conflict = _check_appointment_conflict(
+    errors = _availability_errors(
         db, store=store_full, appointment_date=appointment_date,
         appointment_time=appointment_time, duration_minutes=int(duration_minutes),
+        category=category, service_name=service_name,
     )
-    if conflict:
-        return (f"❌ 时间冲突：{conflict.appointment_date} {conflict.appointment_time} "
-                f"门店已有预约 #{conflict.id} {conflict.customer_name}，请换时间")
+    if errors:
+        return f"❌ {errors[0]}"
 
     # 复诵
     summary = (

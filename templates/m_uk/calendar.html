@@ -136,6 +136,10 @@
   .cal-cell .blk.beauty  { color: var(--accent-amber); }
   .cal-cell .blk.medical { color: var(--accent-red); }
   .cal-cell .blk.all     { color: var(--accent-red); }
+  .cal-cell.early {
+    box-shadow: inset 0 -2px 0 var(--ink);
+  }
+  .cal-cell .blk.early { color: var(--ink); font-style: normal; }
 </style>
 {% endblock %}
 
@@ -169,11 +173,11 @@
 {# 网格 #}
 <div class="cal-grid">
   {% for c in cells %}
-  <a class="cal-cell {% if not c.in_month %}out{% endif %} {% if c.is_today %}today{% endif %} {% if c.blocks %}blocked{% endif %}"
+  <a class="cal-cell {% if not c.in_month %}out{% endif %} {% if c.is_today %}today{% endif %} {% if c.has_closure %}blocked{% elif c.has_early %}early{% endif %}"
      href="/m/appointments?scope=today&d={{ c.iso }}">
     <span class="day">{{ c.day }}</span>
     {% for blk in c.blocks %}
-    <span class="blk {{ blk.track }}">{{ blk.title }}</span>
+    <span class="blk {{ blk.track }} {{ blk.kind }}">{{ blk.title }}</span>
     {% endfor %}
     {% if c.bucket %}
       <span class="n">{{ c.bucket.total }}</span>

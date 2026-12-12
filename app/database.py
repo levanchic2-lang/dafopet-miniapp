@@ -1876,6 +1876,8 @@ def _try_sqlite_migrations() -> None:
                 conn.execute(text("ALTER TABLE calendar_blocks ADD COLUMN start_time VARCHAR(5) DEFAULT ''"))
             if cb_cols and "end_time" not in cb_names:
                 conn.execute(text("ALTER TABLE calendar_blocks ADD COLUMN end_time VARCHAR(5) DEFAULT ''"))
+            if cb_cols and "block_kind" not in cb_names:
+                conn.execute(text("ALTER TABLE calendar_blocks ADD COLUMN block_kind VARCHAR(20) DEFAULT ''"))
 
             conn.execute(text(
                 "CREATE TABLE IF NOT EXISTS tnr_store_configs ("
