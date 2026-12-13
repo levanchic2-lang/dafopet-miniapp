@@ -14,6 +14,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services.exam_report_names import exam_report_download_name
 from app.models import (
     Cage,
     Customer,
@@ -243,6 +244,7 @@ def _copy_original_exam_files(
     out_dir: Path,
     image_dir: Path,
     files: list[dict],
+    pet_name: str = "",
 ) -> None:
     for idx, rpt in enumerate(order.reports or [], start=1):
         src = Path(rpt.file_path or "")
@@ -250,11 +252,12 @@ def _copy_original_exam_files(
             continue
         ext = src.suffix or (".pdf" if (rpt.file_type or "").lower() == "pdf" else ".jpg")
         label = rpt.item_label or rpt.original_name or f"附件{idx}"
-        dst = out_dir / f"原始检查附件_EX{order.id:06d}_{idx}_{_safe_name(label)}{ext}"
+        base_name = f"原始检查附件_EX{order.id:06d}_{idx}_{_safe_name(label)}{ext}"
+        dst = out_dir / exam_report_download_name(base_name, pet_name)
         shutil.copy2(src, dst)
         source_label = f"检查原始附件 EX{order.id:06d} · {label}"
         _add_manifest_file(files, "exam_attachment", source_label, dst, out_dir)
-        image_stem = f"原始检查附件_EX{order.id:06d}_{idx}_{_safe_name(label)}"
+        image_stem = Path(dst.name).stem
         if (rpt.file_type or "").lower() == "pdf" or src.suffix.lower() == ".pdf":
             _pdf_to_jpegs(dst, image_dir, image_stem, files, out_dir, "exam_attachment", source_label)
         else:
@@ -626,7 +629,9 @@ def generate_insurance_material_snapshot(
         style = detect_report_style(items)
         image_reports = [r for r in order.reports if (r.file_type or "image").lower() != "pdf"]
         pdf_reports = [r for r in order.reports if (r.file_type or "").lower() == "pdf"]
-        exam_pdf = out_dir / f"检查报告_EX{order.id:06d}.pdf"
+        exam_pdf = out_dir / exam_report_download_name(
+            f"检查报告_EX{order.id:06d}.pdf", pet.name if pet else "",
+        )
         _render_pdf(
             templates,
             "admin_exam_print.html",
@@ -649,7 +654,9 @@ def generate_insurance_material_snapshot(
             exam_pdf, image_dir, exam_pdf.stem, files, out_dir,
             "exam_report", f"检查报告 EX{order.id:06d}",
         )
-        _copy_original_exam_files(db, order, out_dir, image_dir, files)
+        _copy_original_exam_files(
+            db, order, out_dir, image_dir, files, pet_name=(pet.name if pet else ""),
+        )
 
     zip_path = _make_zip(out_dir, files, f"{title}_v{version}")
     image_zip_path = _make_image_zip(out_dir, files)

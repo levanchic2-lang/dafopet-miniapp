@@ -193,7 +193,8 @@ function confirmExamVoid(form, paidAmount) {
           {% if rpt.item_label %}<div style="font-weight:600;margin-bottom:0.15rem;">{{ rpt.item_label }}</div>{% endif %}
           <a href="/admin/exam-reports/{{ rpt.id }}/file" target="_blank" title="浏览器内预览">查看</a>
           <span style="color:var(--muted);margin:0 .25rem;">·</span>
-          <a href="/admin/exam-reports/{{ rpt.id }}/file?download=1" title="保存到本地" download="{{ rpt.original_name or '' }}">下载</a>
+          {% set dl = (rpt.original_name or '') | exam_download_name(download_pet_name if download_pet_name is defined else (pet.name if pet else '')) %}
+          <a href="/admin/exam-reports/{{ rpt.id }}/file?download=1" title="保存到本地"{% if dl %} download="{{ dl }}"{% endif %}>下载</a>
           <span style="color:var(--muted);margin-left:0.4rem;">{{ rpt.file_type | upper }}</span>
           <div style="color:var(--muted);margin-top:0.15rem;">{{ rpt.uploaded_by }} · {{ (rpt.uploaded_at | bjtime).strftime('%m-%d %H:%M') }}</div>
           <form method="post" action="/admin/exam-orders/{{ order.id }}/delete-report/{{ rpt.id }}"

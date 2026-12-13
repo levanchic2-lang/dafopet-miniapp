@@ -45,20 +45,51 @@ Page({
   openReport(e) {
     const id = Number(e.currentTarget.dataset.id || 0);
     const type = e.currentTarget.dataset.type || "pdf";
+    const dataset = e.currentTarget.dataset || {};
+    const downloadName = String(dataset.downloadName || dataset.downloadname || "").replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, "").trim();
     if (!id || this.data.opening) return;
     let token = ""; try { token = wx.getStorageSync("STAFF_TOKEN") || ""; } catch (err) {}
     this.setData({ opening: id }); wx.showLoading({ title: "打开报告" });
-    wx.downloadFile({
-      url: app.globalData.apiBase + "/api/staff-miniapp/reports/" + id + "/file",
-      header: { Authorization: "Bearer " + token },
-      success: res => {
-        if (res.statusCode !== 200) { wx.showToast({ title: "报告下载失败", icon: "none" }); return; }
-        if (type === "image") wx.previewImage({ urls: [res.tempFilePath], current: res.tempFilePath });
-        else wx.openDocument({ filePath: res.tempFilePath, showMenu: true, fail: () => wx.showToast({ title: "无法打开该报告", icon: "none" }) });
-      },
-      fail: () => wx.showToast({ title: "报告下载失败", icon: "none" }),
-      complete: () => { wx.hideLoading(); this.setData({ opening: 0 }); }
-    });
+    const savedPath = (downloadName && wx.env && wx.env.USER_DATA_PATH) ? (wx.env.USER_DATA_PATH + "/" + downloadName) : "";
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      wx.hideLoading();
+      this.setData({ opening: 0 });
+    };
+    const openLocal = (path) => {
+      if (!path) { wx.showToast({ title: "报告下载失败", icon: "none" }); return; }
+      if (type === "image") wx.previewImage({ urls: [path], current: path });
+      else wx.openDocument({ filePath: path, showMenu: true, fail: () => wx.showToast({ title: "无法打开该报告", icon: "none" }) });
+    };
+    const download = (useSaved) => {
+      const options = {
+        url: app.globalData.apiBase + "/api/staff-miniapp/reports/" + id + "/file",
+        header: { Authorization: "Bearer " + token },
+        success: res => {
+          if (res.statusCode !== 200) {
+            if (useSaved) { download(false); return; }
+            wx.showToast({ title: "报告下载失败", icon: "none" });
+            finish();
+            return;
+          }
+          openLocal(res.filePath || res.tempFilePath);
+          finish();
+        },
+        fail: () => {
+          if (useSaved) { download(false); return; }
+          wx.showToast({ title: "报告下载失败", icon: "none" });
+          finish();
+        }
+      };
+      if (useSaved && savedPath) {
+        try { wx.getFileSystemManager().unlinkSync(savedPath); } catch (err) {}
+        options.filePath = savedPath;
+      }
+      wx.downloadFile(options);
+    };
+    download(!!savedPath);
   },
   onPullDownRefresh() { this.load(); }
 });
