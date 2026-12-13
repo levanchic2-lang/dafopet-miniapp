@@ -565,7 +565,8 @@ function confirmExamVoid(form, paidAmount) {
           <div class="label unassigned">未指定归属</div>
           {% endif %}
           <a href="/admin/exam-reports/{{ rpt.id }}/file" target="_blank">查看</a>
-          <a href="/admin/exam-reports/{{ rpt.id }}/file?download=1" download="{{ rpt.original_name or '' }}">下载</a>
+          {% set dl = (rpt.original_name or '') | exam_download_name(download_pet_name if download_pet_name is defined else (pet.name if pet else '')) %}
+          <a href="/admin/exam-reports/{{ rpt.id }}/file?download=1"{% if dl %} download="{{ dl }}"{% endif %}>下载</a>
           <span class="type">{{ rpt.file_type | upper }}</span>
           <div class="meta">{{ rpt.uploaded_by }} · {{ (rpt.uploaded_at | bjtime).strftime('%m-%d %H:%M') }}</div>
           <form method="post" action="/admin/exam-orders/{{ order.id }}/delete-report/{{ rpt.id }}"

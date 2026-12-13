@@ -146,6 +146,12 @@ from app.models import (
     PublicContent,
     WalkInRegistration,
 )
+from app.services.exam_report_names import (
+    content_disposition as exam_report_content_disposition,
+    exam_report_download_filename,
+    exam_report_download_name,
+    resolve_exam_order_pet_name,
+)
 from app.services import ai_job_recovery
 from app.services import registration as registration_svc
 from app.services.business_summary import (
@@ -324,6 +330,13 @@ def _filter_ai_review_view(raw: str | None) -> dict:
 
 
 templates.env.filters["ai_review_view"] = _filter_ai_review_view
+
+
+def _filter_exam_download_name(original_name, pet_name=""):
+    return exam_report_download_name(original_name or "", pet_name or "")
+
+
+templates.env.filters["exam_download_name"] = _filter_exam_download_name
 
 
 def _filter_parse_json(s):
@@ -9375,7 +9388,11 @@ async def api_staff_miniapp_pet_detail(
         ).order_by(ExamReport.id.desc()).limit(50).all()
         reports = [{
             "id": report.id, "date": visit.visit_date or "", "label": report.item_label or "检查报告",
-            "name": report.original_name or f"报告 {report.id}", "file_type": report.file_type or "image",
+            "name": report.original_name or f"报告 {report.id}",
+            "download_name": exam_report_download_name(
+                report.original_name or f"报告 {report.id}", pet.name if pet else "",
+            ),
+            "file_type": report.file_type or "image",
         } for report, _order, visit in report_rows]
 
     vaccines = db.query(Vaccination).filter(
@@ -9790,7 +9807,12 @@ async def api_staff_miniapp_report_file(
     if not path:
         raise HTTPException(404, "检查报告文件不存在")
     ctype = mimetypes.guess_type(report.original_name or path.name)[0] or "application/octet-stream"
-    return FileResponse(path, media_type=ctype, filename=report.original_name or path.name)
+    filename = exam_report_download_filename(db, report, path.name)
+    return FileResponse(
+        path,
+        media_type=ctype,
+        headers={"Content-Disposition": exam_report_content_disposition("attachment", filename)},
+    )
 
 
 _CASE_MEDIA_STAGES = {
@@ -35630,6 +35652,7 @@ async def admin_exam_order_detail(
         "xray_reports": xray_reports,
         "has_cbc": has_cbc, "cbc_items": cbc_items,
         "cbc_reports": cbc_reports,
+        "download_pet_name": resolve_exam_order_pet_name(db, order),
         "csrf_token": _get_csrf_token(request),
     })
 
@@ -38221,16 +38244,14 @@ async def admin_exam_report_file(
     if not p.exists():
         raise HTTPException(404)
     media = "application/pdf" if rpt.file_type == "pdf" else "image/jpeg"
-    if download:
-        # Content-Disposition: attachment + filename → 浏览器触发下载
-        return FileResponse(str(p), media_type=media, filename=rpt.original_name)
-    # 内联预览：Content-Disposition: inline → PDF 浏览器内打开，图片直接显示
-    from urllib.parse import quote as _q
-    safe_name = _q(rpt.original_name or "report")
+    # 文件名在这次响应里决定，不回写 original_name。预览和下载用同一个名字，
+    # 这样从预览里另存也为带宠物名的文件。
+    filename = exam_report_download_filename(db, rpt, p.name)
+    disposition = "attachment" if download else "inline"
     return FileResponse(
         str(p),
         media_type=media,
-        headers={"Content-Disposition": f'inline; filename*=UTF-8\'\'{safe_name}'},
+        headers={"Content-Disposition": exam_report_content_disposition(disposition, filename)},
     )
 
 

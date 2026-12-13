@@ -47,7 +47,7 @@
     </view>
 
     <view wx:if="{{activeTab === 'reports'}}">
-      <view wx:for="{{reports}}" wx:key="id" class="detail-row tappable" data-id="{{item.id}}" data-type="{{item.file_type}}" bindtap="openReport"><view><view class="detail-row-title">{{item.label}}</view><view class="detail-row-sub">{{item.date}} · {{item.name}}</view></view><text class="detail-arrow">{{opening === item.id ? '…' : '打开'}}</text></view>
+      <view wx:for="{{reports}}" wx:key="id" class="detail-row tappable" data-id="{{item.id}}" data-type="{{item.file_type}}" data-download-name="{{item.download_name}}" bindtap="openReport"><view><view class="detail-row-title">{{item.label}}</view><view class="detail-row-sub">{{item.date}} · {{item.name}}</view></view><text class="detail-arrow">{{opening === item.id ? '…' : '打开'}}</text></view>
       <view wx:if="{{!reports.length}}" class="staff-empty">暂无检查报告。</view>
     </view>
 
