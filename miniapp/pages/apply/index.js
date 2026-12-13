@@ -2,6 +2,7 @@ const { postJson, getJson, wxLoginCode } = require("../../utils/api");
 const { runWithPrivacyGuard } = require("../../utils/privacy");
 const subscribe = require("../../utils/subscribe");
 const draftLib = require("../../utils/apply_draft");
+const clinicStores = require("../../utils/clinic_stores");
 // 优先 .js 模块（require 更可靠），缺失时退 .json 兼容
 const shenzhenRegionsLocal = (() => {
   try { return require("../../utils/shenzhen_regions.js"); } catch (e) {}
@@ -28,7 +29,7 @@ Page({
       applicant_name: "",
       phone: "",
       address: "",
-      clinic_store: "大风动物医院（东环店）",
+      clinic_store: "",
       location_lat: "",
       location_lng: "",
       location_address: "",
@@ -44,10 +45,14 @@ Page({
     },
     storeOptions: [
       { value: "", label: "请选择门店" },
-      { value: "大风动物医院（东环店）", label: "大风动物医院（东环店）" },
-      { value: "大风动物医院（横岗店）", label: "大风动物医院（横岗店）" }
+      { value: "大风动物医院（东环店）", label: "东环店 · 龙华区" },
+      { value: "大风动物医院（横岗店）", label: "横岗店 · 龙岗区横岗街道" }
     ],
+    storeCards: clinicStores.CARDS,
     storeIndex: 0,
+    storeAreaWarning: "",
+    submittedStoreTitle: "",
+    submittedStoreAddress: "",
     planOptions: [
       { value: "原地放归", label: "原地放归" },
       { value: "短期术后寄养 / 笼养观察后放归", label: "短期术后寄养 / 笼养观察后放归" },
@@ -179,7 +184,7 @@ Page({
     let local = null;
     try { local = wx.getStorageSync(draftLib.LAST_PERSONAL_KEY) || null; } catch (e) { local = null; }
     const form = Object.assign({}, this.data.form);
-    // 门店选择器初始停在「请选择」，默认值不能挡住上次提交的门店。
+    // 未点选时不能带着隐藏的东环店。上次申请的门店也不再自动带出。
     if ((this.data.storeIndex || 0) === 0) form.clinic_store = "";
     const resolved = draftLib.resolvePersonalPrefill({
       profile: profile,
@@ -196,13 +201,9 @@ Page({
     const fields = resolved.patch || {};
     const patch = {};
     Object.keys(fields).forEach((key) => {
+      if (key === "clinic_store") return;
       patch["form." + key] = fields[key];
     });
-    if (fields.clinic_store) {
-      const store = draftLib.canonicalStore(fields.clinic_store);
-      patch["form.clinic_store"] = store;
-      patch.storeIndex = draftLib.storeIndexFor(this.data.storeOptions, store);
-    }
     if (!this._userEdited) patch.idConsent = false;
     const done = () => {
       if (this._restoredDraft) return;
@@ -323,7 +324,8 @@ Page({
   _applyDraftFields(draft) {
     this._restorePending = true;
     const form = Object.assign(draftLib.blankForm(), this.data.form, draft.form || {});
-    form.clinic_store = draftLib.canonicalStore(form.clinic_store);
+    const storeIndex = Number(draft.storeIndex || 0);
+    form.clinic_store = draftLib.restoreStore(form.clinic_store, storeIndex);
     form.suture_preference = "external";
     const patch = {
       form: form,
@@ -336,7 +338,7 @@ Page({
       proxyConsent: !!draft.proxyConsent,
       planIndex: draftLib.optionIndex(this.data.planOptions, form.post_surgery_plan, draft.planIndex || 0),
       genderIndex: draftLib.optionIndex(this.data.genderOptions, form.cat_gender, draft.genderIndex || 0),
-      storeIndex: draftLib.storeIndexFor(this.data.storeOptions, form.clinic_store),
+      storeIndex: form.clinic_store ? storeIndex : 0,
       images: draft.images || [],
       videos: draft.videos || [],
       mediaReady: (draft.images || []).length >= 2,
@@ -643,6 +645,13 @@ Page({
     }
     const full = detail ? (prefix ? prefix + " " + detail : detail) : prefix;
     if (this.data.form.address !== full) this.setData({ "form.address": full });
+    this._refreshStoreWarning();
+  },
+
+  _refreshStoreWarning() {
+    const names = this._addressNames();
+    const warning = clinicStores.districtWarning(names.districtName, this.data.form.clinic_store);
+    if (warning !== this.data.storeAreaWarning) this.setData({ storeAreaWarning: warning });
   },
 
   onAddrDistrictPick(e) {
@@ -996,12 +1005,14 @@ Page({
     }
   },
 
-  onStoreChange(e) {
-    const idx = Number(e.detail.value || 0);
+  onPickStore(e) {
+    const value = (e.currentTarget.dataset && e.currentTarget.dataset.value) || "";
+    const index = Number((e.currentTarget.dataset && e.currentTarget.dataset.index) || 0) + 1;
+    const card = clinicStores.cardFor(value);
     this.setData({
-      storeIndex: idx,
-      "form.clinic_store": this.data.storeOptions[idx].value
-    });
+      storeIndex: card ? index : 0,
+      "form.clinic_store": card ? card.value : ""
+    }, () => this._refreshStoreWarning());
     this._scheduleDraftSave();
   },
 
@@ -1150,8 +1161,25 @@ Page({
     }
     // 缓存手机号供预约页 TNR 配额检查使用
     try { wx.setStorageSync("USER_PHONE", String(form.phone || "").trim()); } catch(e2) {}
-    // 必须在本次点击里同步拉起授权，不能先 await 网络请求。
-    this._askReviewSubscribeThenSubmit();
+    const card = clinicStores.cardFor(form.clinic_store);
+    const names = this._addressNames();
+    const warning = clinicStores.districtWarning(names.districtName, form.clinic_store);
+    const lines = [
+      card ? card.title : form.clinic_store,
+      card ? card.address : "",
+      "手术和复查都在这家店。",
+      warning
+    ].filter(Boolean);
+    wx.showModal({
+      title: "请确认门店",
+      content: lines.join("\n"),
+      confirmText: "确认提交",
+      cancelText: "返回修改",
+      success: (modal) => {
+        if (!modal.confirm) return;
+        this._askReviewSubscribeThenSubmit();
+      }
+    });
   },
 
   _askReviewSubscribeThenSubmit() {
@@ -1413,7 +1441,16 @@ Page({
       );
 
       this._rememberSubmittedPersonal();
-      this.setData({ result: j, submitting: false, images: [], videos: [], mediaReady: false });
+      const card = clinicStores.cardFor(form.clinic_store);
+      this.setData({
+        result: j,
+        submitting: false,
+        images: [],
+        videos: [],
+        mediaReady: false,
+        submittedStoreTitle: card ? card.title : (form.clinic_store || ""),
+        submittedStoreAddress: card ? card.address : ""
+      });
       this._draftClosed = true;
       this._allowDraftSave = false;
       if (this._draftTimer) {

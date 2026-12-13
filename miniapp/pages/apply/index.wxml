@@ -88,9 +88,19 @@
   <textarea class="textarea textarea-lg addr-detail" value="{{addressDetailInput}}" maxlength="240" placeholder="道路、门牌号、楼栋单元等" auto-height show-confirm-bar="{{false}}" bindinput="onAddressDetailInput" />
 
   <view class="label">预约门店</view>
-  <picker class="picker picker-lg" mode="selector" range="{{storeOptions}}" range-key="label" value="{{storeIndex}}" bindchange="onStoreChange">
-    <view style="{{storeOptions[storeIndex].value === '' ? 'color:#777;' : ''}}">{{storeOptions[storeIndex].label}}</view>
-  </picker>
+  <view class="sub">请点选一家。手术和复查都在这家店。</view>
+  <view
+    wx:for="{{storeCards}}"
+    wx:key="value"
+    class="store-card {{form.clinic_store === item.value ? 'selected' : ''}}"
+    data-value="{{item.value}}"
+    data-index="{{index}}"
+    bindtap="onPickStore"
+  >
+    <view class="store-card-title">{{item.title}}</view>
+    <view class="store-card-addr">{{item.address}}</view>
+  </view>
+  <view wx:if="{{storeAreaWarning}}" class="tip tip-warn" style="margin-top:12rpx;">{{storeAreaWarning}}</view>
 
   <view class="label">术后打算</view>
   <picker class="picker picker-lg" mode="selector" range="{{planOptions}}" range-key="label" value="{{planIndex}}" bindchange="onPlanChange">
@@ -236,6 +246,9 @@
     <view class="tag ok">提交成功</view>
     <view style="margin-top:10rpx;">申请编号：#{{result.id}}</view>
     <view>当前状态：{{result.status_zh || result.status}}</view>
+    <view wx:if="{{submittedStoreTitle}}" style="margin-top:10rpx;font-weight:700;">{{submittedStoreTitle}}</view>
+    <view wx:if="{{submittedStoreAddress}}">{{submittedStoreAddress}}</view>
+    <view wx:if="{{submittedStoreTitle}}">手术和复查都在这家店。</view>
     <view wx:if="{{result.ai_summary && result.ai_summary.is_likely_stray !== null}}">
       AI 预审：{{result.ai_summary.is_likely_stray ? '疑似流浪猫' : '非流浪猫'}}（置信度 {{result.ai_summary.confidence}}）
     </view>

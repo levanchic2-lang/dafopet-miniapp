@@ -39,11 +39,20 @@
 
  <div class="row2">
  <div>
- <label for="clinic_store">预约门店</label>
- <select class="input-lg" id="clinic_store" name="clinic_store" required>
- <option value="大风动物医院（东环店）">大风动物医院（东环店）</option>
- <option value="大风动物医院（横岗店）">大风动物医院（横岗店）</option>
- </select>
+ <label>预约门店</label>
+ <p class="addr-hint">请点选一家。手术和复查都在这家店。</p>
+ <div class="store-card-list" id="storeCards">
+  <button type="button" class="store-card" data-store="大风动物医院（东环店）" data-title="东环店 · 龙华区" data-address="深圳市龙华区龙华街道三联社区建设路150号聚豪国际108" data-district="龙华区">
+   <strong>东环店 · 龙华区</strong>
+   <span>深圳市龙华区龙华街道三联社区建设路150号聚豪国际108</span>
+  </button>
+  <button type="button" class="store-card" data-store="大风动物医院（横岗店）" data-title="横岗店 · 龙岗区横岗街道" data-address="深圳市龙岗区横岗街道华侨新村社区隆盛花园S2栋商铺A1013" data-district="龙岗区">
+   <strong>横岗店 · 龙岗区横岗街道</strong>
+   <span>深圳市龙岗区横岗街道华侨新村社区隆盛花园S2栋商铺A1013</span>
+  </button>
+ </div>
+ <p class="addr-hint" id="storeAreaHint" hidden></p>
+ <input type="hidden" id="clinic_store" name="clinic_store" value=""/>
  </div>
  <!-- 期望手术日期已移至审核通过后预约流程 -->
  </div>
@@ -100,5 +109,23 @@
 
  <button type="submit" style="margin-top:1.25rem;">提交申请</button>
  </form>
+ <div id="storeConfirm" hidden style="position:fixed;inset:0;background:rgba(26,26,26,0.45);z-index:20;display:flex;align-items:center;justify-content:center;padding:24px;">
+  <div style="background:#fdfcf8;border:0.5px solid #1a1a1a;max-width:420px;width:100%;padding:28px 24px;">
+   <div style="font-weight:700;font-size:1.15rem;margin-bottom:12px;">请确认门店</div>
+   <div id="storeConfirmText" style="line-height:1.7;white-space:pre-line;"></div>
+   <div style="display:flex;gap:12px;margin-top:20px;">
+    <button type="button" id="storeConfirmBack" class="secondary" style="flex:1;">返回修改</button>
+    <button type="button" id="storeConfirmOk" style="flex:1;">确认提交</button>
+   </div>
+  </div>
+ </div>
+ <style>
+  .store-card-list { display:flex; flex-direction:column; gap:10px; margin-top:8px; }
+  .store-card { text-align:left; border:0.5px solid #d8d4cc; background:#fdfcf8; padding:14px 16px; cursor:pointer; font:inherit; color:#1a1a1a; width:100%; }
+  .store-card.selected { border:1.5px solid #1a1a1a; background:#f4f1ec; }
+  .store-card strong { display:block; font-size:1.05rem; }
+  .store-card span { display:block; margin-top:6px; color:#4a4a4a; font-size:0.92rem; line-height:1.6; }
+  #storeConfirm[hidden] { display:none !important; }
+ </style>
  <div id="out"></div>
 </div>

@@ -100,9 +100,11 @@
  <div>
  <label for="clinic_store">预约门店</label>
  <select class="input-lg" id="clinic_store" name="clinic_store" required>
- <option value="大风动物医院（东环店）">大风动物医院（东环店）</option>
- <option value="大风动物医院（横岗店）">大风动物医院（横岗店）</option>
+ <option value="" selected>请选择门店</option>
+ <option value="大风动物医院（东环店）">东环店 · 龙华区（深圳市龙华区龙华街道三联社区建设路150号聚豪国际108）</option>
+ <option value="大风动物医院（横岗店）">横岗店 · 龙岗区横岗街道（深圳市龙岗区横岗街道华侨新村社区隆盛花园S2栋商铺A1013）</option>
  </select>
+ <p class="addr-hint">手术和复查都在所选门店。请主动选择，不要沿用默认。</p>
  </div>
  <!-- 期望手术日期已移至审核通过后预约流程 -->
  </div>
@@ -211,6 +213,19 @@ document.getElementById("f").addEventListener("submit", async (e) => {
  out.innerHTML = '<div class="msg err">地址总长度不能超过 500 字，请缩短详细地址。</div>';
  return;
  }
+ const storeSel = document.getElementById("clinic_store");
+ const storeValue = storeSel && storeSel.value ? storeSel.value.trim() : "";
+ if (!storeValue) {
+ out.innerHTML = '<div class="msg err">请选择预约门店。</div>';
+ return;
+ }
+ if (!window.__storeConfirmed) {
+  const label = storeSel.options[storeSel.selectedIndex] ? storeSel.options[storeSel.selectedIndex].text : storeValue;
+  const ok = window.confirm(label + "\n手术和复查都在这家店。\n确认提交？");
+  if (!ok) return;
+  window.__storeConfirmed = true;
+ }
+ window.__storeConfirmed = false;
  const fd = new FormData(e.target);
  fd.set("agree_ear_tip", e.target.agree_ear_tip.checked ? "true" : "false");
  fd.set("agree_no_pet_fraud", e.target.agree_no_pet_fraud.checked ? "true" : "false");

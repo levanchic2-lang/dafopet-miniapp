@@ -1,5 +1,6 @@
 const { getJson, postJson, wxLoginCode } = require("../../utils/api");
 const subscribe = require("../../utils/subscribe");
+const clinicStores = require("../../utils/clinic_stores");
 
 const BEAUTY_ADDON_OPTIONS = ["去浮毛", "SPA", "护发素", "纯手剪", "药浴", "去油"];
 // 与后端 _BEAUTY_ADDON_EXTRA_MINUTES 一致。去浮毛即价目表「去底绒」，按体重加时；
@@ -139,6 +140,12 @@ Page({
     categoryIndex: 0,
     serviceIndex: 0,
     storeIndex: -1,
+    storeCards: clinicStores.CARDS,
+    tnrStoreCard: null,
+    tnrAppStore: "",
+    tnrStoreKicker: "",
+    tnrStoreMissing: false,
+    storeOverrideAck: "",
     petGenderIndex: 0,
     // 代预约
     proxyRelations: [
@@ -437,7 +444,15 @@ Page({
         "form.coat_length": isBeauty ? (BEAUTY_COAT_OPTIONS[0] || "") : "",
         "form.related_application_id": initTnrAppId,
       });
+      const prefillSnapshot = this._prefill || {};
       this._applyPrefill(categories, stores, petGenders);
+      if (!this._editId && firstCategory.value === "tnr") {
+        this.setData(this._bindTnrApplicationStore(
+          stores,
+          prefillSnapshot.related_application_id || initTnrAppId,
+          prefillSnapshot.store || ""
+        ));
+      }
       // 编辑模式：加载原预约数据并覆盖预填
       if (this._editId) {
         this._loadEditData(categories, stores, petGenders);
@@ -610,6 +625,13 @@ Page({
       // 手机号需用户重新输入（脱敏），提示用户
       patch["form.phone"] = "";
       Object.assign(patch, this._tnrHourPatch(appt.store || "", true, appt.appointment_time || ""));
+      const lockedCard = clinicStores.cardFor(appt.store || "");
+      if (lockedCard) {
+        patch.tnrStoreCard = lockedCard;
+        patch.tnrStoreKicker = "预约门店";
+        patch.tnrStoreMissing = false;
+        patch.storeOverrideAck = "";
+      }
       this.setData(patch);
       wx.showToast({ title: "预约信息已加载", icon: "none", duration: 1500 });
     } catch (e) {
@@ -700,7 +722,7 @@ Page({
       storeIndex = -1;
       storeVal = "";
     }
-    this.setData({
+    const patch = {
       categoryIndex: idx,
       serviceIndex: 0,
       serviceOptions,
@@ -731,16 +753,110 @@ Page({
       "form.pet_size":    isBeauty ? (this._beautySizeFor(firstService.name)[0] || "") : "",
       "form.coat_length": isBeauty ? (BEAUTY_COAT_OPTIONS[0] || "") : "",
       "form.addon_services": ""
-    });
+    };
+    if (category.value === "tnr") {
+      Object.assign(patch, this._bindTnrApplicationStore(stores, patch["form.related_application_id"], ""));
+    }
+    this.setData(patch);
     if (isBeauty) this.scheduleBeautySlots();
   },
 
   onTnrAppChange(e) {
     const idx = Number(e.detail.value || 0);
     const app = (this._approvedApps || [])[idx];
-    this.setData({
-      tnrAppIndex: idx,
+    const patch = this._bindTnrApplicationStore(this.data.stores, app ? app.id : "", "");
+    patch.tnrAppIndex = idx;
+    this.setData(patch);
+  },
+
+  _bindTnrApplicationStore(stores, preferredAppId, queryStore) {
+    const apps = this._approvedApps || [];
+    let app = null;
+    if (preferredAppId) {
+      app = apps.find((item) => String(item.id) === String(preferredAppId)) || null;
+    }
+    if (!app && apps.length) app = apps[0];
+    const appStore = app ? (app.clinic_store || "") : "";
+    const appCard = clinicStores.cardFor(appStore);
+    let storeValue = appCard ? appCard.value : "";
+    if (!appCard && queryStore) {
+      const fallback = clinicStores.cardFor(queryStore);
+      if (fallback) storeValue = fallback.value;
+    }
+    const list = stores || [];
+    const canonical = clinicStores.canonicalStore(storeValue);
+    const idx = list.findIndex((item) => clinicStores.canonicalStore(item) === canonical);
+    const appIndex = app ? apps.findIndex((item) => String(item.id) === String(app.id)) : 0;
+    return Object.assign({
+      tnrAppIndex: appIndex >= 0 ? appIndex : 0,
       "form.related_application_id": app ? String(app.id) : "",
+      storeIndex: idx,
+      "form.store": storeValue,
+    }, this._tnrStoreFields(storeValue, appStore, ""), this._tnrHourPatch(storeValue, false));
+  },
+
+  _tnrStoreFields(storeValue, appStore, ack) {
+    const card = clinicStores.cardFor(storeValue);
+    const appCard = clinicStores.cardFor(appStore);
+    const overridden = !!(ack && card && appCard && card.value !== appCard.value);
+    let kicker = "请选择门店";
+    if (overridden) kicker = "您已确认更换门店";
+    else if (appCard) kicker = "申请时登记的门店";
+    else if (card) kicker = "请确认门店";
+    return {
+      tnrStoreCard: card,
+      tnrAppStore: appCard ? appCard.value : "",
+      tnrStoreMissing: !appCard && !card,
+      tnrStoreKicker: kicker,
+      storeOverrideAck: overridden ? clinicStores.OVERRIDE_ACK : "",
+    };
+  },
+
+  _setTnrStore(storeValue, ack) {
+    const card = clinicStores.cardFor(storeValue);
+    const value = card ? card.value : "";
+    const list = this.data.stores || [];
+    const idx = list.findIndex((item) => clinicStores.canonicalStore(item) === clinicStores.canonicalStore(value));
+    this.setData(Object.assign({
+      storeIndex: idx,
+      "form.store": value,
+    }, this._tnrStoreFields(value, this.data.tnrAppStore, ack), this._tnrHourPatch(value, false)));
+  },
+
+  onPickTnrStore(e) {
+    if (this.data.editMode) return;
+    const value = (e.currentTarget.dataset && e.currentTarget.dataset.value) || "";
+    this._setTnrStore(value, "");
+  },
+
+  onRequestStoreChange() {
+    if (this.data.editMode) return;
+    const appStore = this.data.tnrAppStore;
+    if (this.data.storeOverrideAck && appStore) {
+      const back = clinicStores.cardFor(appStore);
+      wx.showModal({
+        title: "改回申请门店",
+        content: [back ? back.title : "", back ? back.address : "", "手术和复查都在这家店。"].filter(Boolean).join("\n"),
+        confirmText: "确认改回",
+        cancelText: "返回修改",
+        success: (res) => {
+          if (!res.confirm || !back) return;
+          this._setTnrStore(back.value, "");
+        }
+      });
+      return;
+    }
+    const other = clinicStores.otherCard(this.data.form.store);
+    if (!other) return;
+    wx.showModal({
+      title: "更换门店",
+      content: other.title + "\n" + other.address + "\n手术和复查都在这家店。",
+      confirmText: "确认更换",
+      cancelText: "返回修改",
+      success: (res) => {
+        if (!res.confirm) return;
+        this._setTnrStore(other.value, clinicStores.OVERRIDE_ACK);
+      }
     });
   },
 
@@ -910,8 +1026,10 @@ Page({
   },
 
   async onSubmit() {
-    if (this.data.submitting || this._arrivalLocked || this.data.arrivalNoticeVisible) return;
+    if (this._bookingInFlight || this._arrivalLocked || this.data.arrivalNoticeVisible) return;
+    this._bookingInFlight = true;
     this.setData({ submitting: true });
+    let waitingConfirm = false;
     try {
       if (!this.data.editMode && (!this.data.canBookTnr || this.data.form.category !== "tnr" || !this.data.form.related_application_id)) {
         wx.showModal({
@@ -970,6 +1088,35 @@ Page({
           return;
         }
       }
+      if (!this.data.editMode && this.data.form.category === "tnr" && !this._bookingStoreConfirmed) {
+        const card = clinicStores.cardFor(this.data.form.store);
+        const lines = [
+          card ? card.title : this.data.form.store,
+          card ? card.address : "",
+          "手术和复查都在这家店。",
+        ];
+        if (this.data.storeOverrideAck) lines.push("您已确认更换门店。");
+        wx.showModal({
+          title: "请确认门店",
+          content: lines.filter(Boolean).join("\n"),
+          confirmText: "确认提交",
+          cancelText: "返回修改",
+          success: (modal) => {
+            this._bookingInFlight = false;
+            this.setData({ submitting: false });
+            if (!modal.confirm) return;
+            this._bookingStoreConfirmed = true;
+            this.onSubmit();
+          },
+          fail: () => {
+            this._bookingInFlight = false;
+            this.setData({ submitting: false });
+          }
+        });
+        waitingConfirm = true;
+        return;
+      }
+      this._bookingStoreConfirmed = false;
       // 同步拉起授权，必须发生在后面的 await 之前，否则微信认为不是用户点击。
       const tmplIds = subscribe.cachedIds("appointment");
       const subPromise = tmplIds.length ? subscribe.requestSubscribe(tmplIds) : Promise.resolve({});
@@ -1025,6 +1172,9 @@ Page({
           payload.pet_size    = this.data.form.pet_size;
           payload.coat_length = this.data.form.coat_length;
         }
+        if (this.data.form.category === "tnr" && this.data.storeOverrideAck) {
+          payload.store_override_ack = this.data.storeOverrideAck;
+        }
         const res = await postJson("/api/appointments/create", payload);
         this._continueAfterTnrReminder("预约已提交", () => {
           if (res && res.appointment && res.appointment.id) {
@@ -1041,6 +1191,8 @@ Page({
         showCancel: false
       });
     } finally {
+      if (waitingConfirm) return;
+      this._bookingInFlight = false;
       if (!this._arrivalLocked) this.setData({ submitting: false });
     }
   }

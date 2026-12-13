@@ -1,5 +1,6 @@
 const { runWithPrivacyGuard } = require("../../utils/privacy");
 const subscribe = require("../../utils/subscribe");
+const clinicStores = require("../../utils/clinic_stores");
 
 const STATUS_ZH = {
   draft: "草稿",
@@ -140,20 +141,23 @@ const CLINIC_CONTACTS = {
   "大风动物医院（东环店）": {
     phone: "18026901718",
     landline: "075528018071",
-    address: "广东省深圳市龙华区龙华街道建设东路聚豪国际a栋8号铺",
+    address: "深圳市龙华区龙华街道三联社区建设路150号聚豪国际108",
     lat: null, lng: null
   },
   "大风动物医院（横岗店）": {
     phone: "17820633031",
     landline: "075528704890",
-    address: "广东省深圳市龙岗区横岗街道华侨新村社区隆盛花园S2商铺A1013",
+    address: "深圳市龙岗区横岗街道华侨新村社区隆盛花园S2栋商铺A1013",
     lat: null, lng: null
   }
 };
 
 function clinicContact(storeName) {
-  const key = String(storeName || "").trim();
-  return CLINIC_CONTACTS[key] || { phone: "", address: "", lat: null, lng: null };
+  const card = clinicStores.cardFor(storeName);
+  const key = card ? card.value : String(storeName || "").trim();
+  const row = CLINIC_CONTACTS[key];
+  if (!row) return { phone: "", address: "", lat: null, lng: null };
+  return Object.assign({}, row, card ? { address: card.address } : {});
 }
 
 function genderZh(g) {

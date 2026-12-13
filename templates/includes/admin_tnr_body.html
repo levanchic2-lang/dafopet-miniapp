@@ -280,8 +280,18 @@
  <p class="sub" style="margin:0.45rem 0 0;">该申请曾进入隔离区，重新申请已通过 {{ a.restart_count }} 次，现可预约。历史照片仍保留，可对照。</p>
  {% endif %}
  <p>
- 门店：<strong>{{ a.clinic_store or '未选' }}</strong>
+ 门店：<strong>{{ (a.clinic_store | store_short) or '未选' }}</strong>
+ {% set area = a.address | address_district %}
+ {% if area %} · 地址区域：{{ area }}{% endif %}
+ {% set area_warn = a.address | store_area_warning(a.clinic_store) %}
+ {% if area_warn %}<span style="color:#7a2828;font-weight:700;"> · {{ area_warn }}</span>{% endif %}
  </p>
+ {% for log in a.store_change_logs or [] %}
+ {% set info = (log.detail or '') | parse_json %}
+ {% if info %}
+ <p class="sub" style="margin:0.15rem 0 0;">{{ log.actor or '员工' }} 于 {{ (log.created_at | bjtime).strftime('%Y-%m-%d %H:%M') if log.created_at else '' }} 把门店从 {{ info.from_label }} 改为 {{ info.to_label }}</p>
+ {% endif %}
+ {% endfor %}
  <p style="margin-top:0.5rem;">
  流浪猫名字：{{ a.cat_nickname or '—' }} · 性别 {{ a.cat_gender }} · {{ a.age_estimate or '年龄未填' }}
  <details style="display:inline-block;margin-left:0.6rem;">
@@ -305,8 +315,9 @@
  <div>
  <label style="font-size:0.82rem;">门店</label>
  <select name="clinic_store" style="font-size:0.85rem;">
- <option value="大风动物医院（东环店）" {% if a.clinic_store == '大风动物医院（东环店）' %}selected{% endif %}>东环店</option>
- <option value="大风动物医院（横岗店）" {% if a.clinic_store == '大风动物医院（横岗店）' %}selected{% endif %}>横岗店</option>
+ <option value="" {% if not (a.clinic_store | store_short) %}selected{% endif %}>未选</option>
+ <option value="大风动物医院（东环店）" {% if (a.clinic_store | store_short) == '东环店' %}selected{% endif %}>东环店</option>
+ <option value="大风动物医院（横岗店）" {% if (a.clinic_store | store_short) == '横岗店' %}selected{% endif %}>横岗店</option>
  </select>
  </div>
  <div>

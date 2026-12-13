@@ -40,7 +40,7 @@ function blankForm() {
     applicant_name: "",
     phone: "",
     address: "",
-    clinic_store: "大风动物医院（东环店）",
+    clinic_store: "",
     location_lat: "",
     location_lng: "",
     location_address: "",
@@ -92,6 +92,7 @@ function resolvePersonalPrefill(input) {
       if (fromApp[key]) merged[key] = fromApp[key];
     });
   }
+  delete merged.clinic_store;
   const patch = applyPersonalFields(form, merged);
   let structured = null;
   const usingLocalAddress = !!(patch.address && patch.address !== serverAddress && local);
@@ -175,7 +176,7 @@ function draftHasContent(draft) {
   if (draft.districtName || draft.streetName) return true;
   if (form.cat_gender && form.cat_gender !== "male") return true;
   if (form.post_surgery_plan && form.post_surgery_plan !== "原地放归") return true;
-  if (form.clinic_store && canonicalStore(form.clinic_store) !== "大风动物医院（东环店）") return true;
+  if (Number(draft.storeIndex || 0) > 0 && String(form.clinic_store || "").trim()) return true;
   if (draft.checks && (draft.checks.ear === false || draft.checks.fraud === false)) return true;
   return false;
 }
@@ -288,6 +289,13 @@ function optionIndex(options, value, fallback) {
   return Number(fallback || 0);
 }
 
+function restoreStore(formStore, storeIndex) {
+  if (!Number(storeIndex || 0)) return "";
+  const text = canonicalStore(formStore);
+  if (text === "大风动物医院（东环店）" || text === "大风动物医院（横岗店）") return text;
+  return "";
+}
+
 function storeIndexFor(options, store) {
   const want = canonicalStore(store);
   const list = options || [];
@@ -376,6 +384,7 @@ module.exports = {
   appendLimited: appendLimited,
   filesToDelete: filesToDelete,
   optionIndex: optionIndex,
+  restoreStore: restoreStore,
   storeIndexFor: storeIndexFor,
   parseStoredAddress: parseStoredAddress,
 };

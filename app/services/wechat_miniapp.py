@@ -292,6 +292,46 @@ def _deliver(
     return True
 
 
+def build_application_result_data(
+    keys: list[str],
+    *,
+    status_text: str,
+    note: str = "",
+    submitted_at: str = "",
+    action_at: str = "",
+    clinic_store: str = "",
+) -> dict[str, Any]:
+    """按已配置的模板字段填审核结果。不新增字段名，避免微信 47003。
+
+    现用模板的文本位是 thing4（事项）。审核通过时把短店名放进这一格，
+    例如「流浪猫TNR·东环店」。time 字段只能放时间，不能改成门店。
+    """
+    from app.services.tnr_stores import result_item_name
+
+    def v(x: str, fallback: str = "—", max_len: int = 20) -> str:
+        s = (x or "").strip()
+        if not s:
+            s = fallback
+        return s[:max_len]
+
+    now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    sub_time = submitted_at or now_str
+    act_time = action_at or now_str
+    data: dict[str, Any] = {}
+    for k in keys:
+        if k.startswith("time"):
+            val = sub_time if k in ("time5", "time3") else act_time
+            data[k] = {"value": val}
+        elif k.startswith("date"):
+            data[k] = {"value": sub_time.split(" ")[0]}
+        elif k == "thing4":
+            data[k] = {"value": v(result_item_name(clinic_store), max_len=20)}
+        else:
+            fallback_text = v(note, fallback=v(status_text), max_len=20)
+            data[k] = {"value": fallback_text}
+    return data
+
+
 def push_application_result(
     db: Session,
     application_id: int,
@@ -304,47 +344,25 @@ def push_application_result(
     submitted_at: str = "",
     action_at: str = "",
     event_key: str = "",
+    clinic_store: str = "",
 ) -> bool:
     """推送：审核结果/状态更新。"""
     if not settings.wechat_tmpl_application_result:
         return
     if not _enabled() or not openid:
         return
-    def v(x: str, fallback: str = "—", max_len: int = 20) -> str:
-        s = (x or "").strip()
-        if not s:
-            s = fallback
-        return s[:max_len]
 
     keys = [k.strip() for k in (settings.wechat_fields_application_result or "").split(",") if k.strip()]
     if not keys:
         keys = ["thing1", "thing2", "thing3", "thing4", "thing5"]
-
-    # 针对你当前使用的模板（thing4,time5,time6）做语义填充：
-    # - thing4：项目名称/事项
-    # - time5：申请时间
-    # - time6：通过/拒绝时间
-    # 其他字段：尽量填非空文本，避免 47003
-    now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
-    sub_time = submitted_at or now_str
-    act_time = action_at or now_str
-
-    data: dict[str, Any] = {}
-    for k in keys:
-        if k.startswith("time"):
-            # 微信 time* 字段要求时间格式
-            val = sub_time if k in ("time5", "time3") else act_time
-            data[k] = {"value": val}
-        elif k.startswith("date"):
-            data[k] = {"value": sub_time.split(" ")[0]}
-        else:
-            # thing*/phrase*/name*/phone_number* 等：文本
-            if k == "thing4":
-                data[k] = {"value": v("流浪猫TNR申请", max_len=20)}
-            else:
-                # 备用内容按优先级填入，确保非空
-                fallback_text = v(note, fallback=v(status_text), max_len=20)
-                data[k] = {"value": fallback_text}
+    data = build_application_result_data(
+        keys,
+        status_text=status_text,
+        note=note,
+        submitted_at=submitted_at,
+        action_at=action_at,
+        clinic_store=clinic_store,
+    )
 
     payload = {
         "touser": openid,
