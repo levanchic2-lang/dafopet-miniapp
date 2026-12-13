@@ -152,6 +152,8 @@ class Appointment(Base):
     pet_name: Mapped[str] = mapped_column(String(120), default="")
     pet_gender: Mapped[str] = mapped_column(String(20), default="")
     store: Mapped[str] = mapped_column(String(120), default="")
+    # 客户在预约页确认换店后，预约门店和申请门店不一致。员工改约不写这个标记。
+    store_mismatch: Mapped[bool] = mapped_column(Boolean, default=False)
     appointment_date: Mapped[str] = mapped_column(String(20), default="")
     appointment_time: Mapped[str] = mapped_column(String(20), default="")
     duration_minutes: Mapped[int] = mapped_column(Integer, default=30)

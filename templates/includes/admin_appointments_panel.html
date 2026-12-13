@@ -379,7 +379,8 @@
  {% if appt.pet_gender == 'female' %} · 母{% elif appt.pet_gender == 'male' %} · 公{% endif %}
  </td>
  <td class="col-store">
- {% if '横岗' in appt.store %}横岗店{% elif '东环' in appt.store %}东环店{% else %}{{ appt.store }}{% endif %}
+ {% if '横岗' in (appt.store or '') %}横岗店{% elif '东环' in (appt.store or '') or appt.store == '龙华店' %}东环店{% else %}{{ appt.store }}{% endif %}
+ {% if appt.store_mismatch %}<div class="pill pill-no" style="margin-top:4px;">门店与申请不一致</div>{% endif %}
  </td>
  <td class="col-status">
  <span class="badge

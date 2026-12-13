@@ -507,6 +507,8 @@ def _try_sqlite_migrations() -> None:
                 conn.execute(text("ALTER TABLE appointments ADD COLUMN proxy_relation VARCHAR(40) DEFAULT ''"))
             if "reminder_pushed_at" not in appointment_names:
                 conn.execute(text("ALTER TABLE appointments ADD COLUMN reminder_pushed_at DATETIME DEFAULT NULL"))
+            if "store_mismatch" not in appointment_names:
+                conn.execute(text("ALTER TABLE appointments ADD COLUMN store_mismatch BOOLEAN DEFAULT 0"))
 
             # 性能：常用筛选字段加索引（存在则跳过）
             conn.execute(text("CREATE INDEX IF NOT EXISTS idx_applications_status ON applications(status)"))

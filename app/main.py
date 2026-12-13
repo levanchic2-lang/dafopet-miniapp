@@ -433,6 +433,26 @@ def _filter_bjtime(dt):
 templates.env.filters["bjtime"] = _filter_bjtime
 
 
+def _filter_store_short(value):
+    from app.services.tnr_stores import canonical_short
+    return canonical_short(value or "") or (value or "")
+
+
+def _filter_address_district(address):
+    from app.services.tnr_stores import address_district
+    return address_district(address or "")
+
+
+def _filter_store_area_warning(address, clinic_store=""):
+    from app.services.tnr_stores import address_store_warning
+    return address_store_warning(address or "", clinic_store or "")
+
+
+templates.env.filters["store_short"] = _filter_store_short
+templates.env.filters["address_district"] = _filter_address_district
+templates.env.filters["store_area_warning"] = _filter_store_area_warning
+
+
 # 门店级价格覆盖（方案 H）— Jinja 全局过滤器
 # 用法：{{ item | eff_price(current_store) }}
 from app.services.pricing import (
@@ -2532,6 +2552,7 @@ async def api_apply(
             note="请按约定时间携带猫咪到院",
             submitted_at=(app_row.created_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if app_row.created_at else "",
             action_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+            clinic_store=app_row.clinic_store or "",
         )
     elif new_status == ApplicationStatus.pre_approved.value:
         push_application_result(
@@ -2893,6 +2914,7 @@ async def api_apply_finalize(app_id: int, request: Request, db: Session = Depend
             note="请按约定时间携带猫咪到院",
             submitted_at=(row.created_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if row.created_at else "",
             action_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+            clinic_store=row.clinic_store or "",
         )
     elif new_status == ApplicationStatus.pre_approved.value:
         push_application_result(
@@ -3306,6 +3328,18 @@ async def page_admin(request: Request, db: Session = Depends(get_db)):
     )
     from app.services.wechat_subscribe import annotate_notify_flags
     annotate_notify_flags(db, list(rows))
+    app_ids = [row.id for row in rows]
+    store_logs: dict[int, list] = {}
+    if app_ids:
+        for log in (
+            db.query(AuditLog)
+            .filter(AuditLog.application_id.in_(app_ids), AuditLog.action == "tnr_store_change")
+            .order_by(AuditLog.id.desc())
+            .all()
+        ):
+            store_logs.setdefault(log.application_id, []).append(log)
+    for row in rows:
+        row.store_change_logs = store_logs.get(row.id, [])
 
     try:
         backup_files = list_backup_zips()
@@ -6650,7 +6684,24 @@ async def admin_edit_cat(
     row.age_estimate = age_estimate
     row.health_note = health_note
     if clinic_store:
-        row.clinic_store = clinic_store
+        from app.services.tnr_stores import canonical_short
+        old_store = row.clinic_store or ""
+        old_short = canonical_short(old_store)
+        new_short = canonical_short(clinic_store)
+        if new_short and new_short != old_short:
+            row.clinic_store = clinic_store
+            _audit(
+                db,
+                request,
+                "tnr_store_change",
+                application_id=app_id,
+                detail={
+                    "from_store": old_store,
+                    "to_store": clinic_store,
+                    "from_label": old_short or old_store or "未选",
+                    "to_label": new_short,
+                },
+            )
     db.commit()
     return _admin_back(request, app_id, f"猫咪信息已更新")
 
@@ -7400,6 +7451,12 @@ async def admin_appointment_reschedule(
     old_duration = row.duration_minutes
 
     row.store = target_store
+    if (row.category or "") == AppointmentCategory.tnr.value and row.related_application_id:
+        linked = db.get(Application, row.related_application_id)
+        if linked:
+            from app.services.tnr_stores import same_store
+            if same_store(linked.clinic_store or "", row.store or ""):
+                row.store_mismatch = False
     row.appointment_date = new_date
     row.appointment_time = new_time
     # 只有员工这次明确改了时长才写入。已保存的时长不按体型重算。
@@ -7480,6 +7537,7 @@ async def manual_approve(app_id: int, request: Request, db: Session = Depends(ge
         note="请按约定时间携带猫咪到院",
         submitted_at=(row.created_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if row.created_at else "",
         action_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        clinic_store=row.clinic_store or "",
     )
     if next_url:
         return RedirectResponse(_safe_next(next_url, "/admin"), status_code=303)
@@ -11863,6 +11921,7 @@ async def api_my_tnr_status(
             "id": r.id,
             "status": r.status,
             "cat_nickname": (r.cat_nickname or "") if reveal_names else "",
+            "clinic_store": r.clinic_store or "",
         }
         for r in rows
     ]
@@ -12282,6 +12341,14 @@ async def api_appointments_create(payload: dict = Body(...), db: Session = Depen
             ApplicationStatus.scheduled.value,
         ):
             raise HTTPException(400, "该TNR申请尚未通过审核，暂不能预约。")
+        from app.services.tnr_stores import customer_booking_store_check
+        store_error, store_mismatch = customer_booking_store_check(
+            app_row.clinic_store or "",
+            str(fields["store"]),
+            str((payload or {}).get("store_override_ack") or ""),
+        )
+        if store_error:
+            raise HTTPException(400, store_error)
     else:
         raise HTTPException(400, "请选择已经通过审核的TNR申请。")
     # TNR 规则校验（含爽约封禁检查）
@@ -12359,6 +12426,7 @@ async def api_appointments_create(payload: dict = Body(...), db: Session = Depen
         pet_name=str(fields["pet_name"]),
         pet_gender=str(fields["pet_gender"]),
         store=str(fields["store"]),
+        store_mismatch=bool(store_mismatch),
         appointment_date=str(fields["appointment_date"]),
         appointment_time=str(fields["appointment_time"]),
         duration_minutes=int(fields["duration_minutes"]),
@@ -12594,6 +12662,20 @@ async def api_wechat_appointment_update(
             raise HTTPException(400, avail_errors[0])
 
     old_slot = (row.appointment_date, row.appointment_time, row.store or "")
+    if (row.category or "") == AppointmentCategory.tnr.value and row.related_application_id:
+        linked = db.get(Application, row.related_application_id)
+        if linked:
+            from app.services.tnr_stores import customer_booking_store_check
+            store_error, store_flag = customer_booking_store_check(
+                linked.clinic_store or "",
+                new_store,
+                str((payload or {}).get("store_override_ack") or ""),
+                current_store=row.store or "",
+            )
+            if store_error:
+                raise HTTPException(400, store_error)
+            if store_flag is not None:
+                row.store_mismatch = store_flag
     row.appointment_date = new_date
     row.appointment_time = new_time
     if new_store:

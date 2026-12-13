@@ -86,11 +86,40 @@
 
     <!-- 预约门店 -->
     <view class="label">预约门店</view>
-    <picker wx:if="{{!editMode && !isBeauty}}" class="picker" mode="selector" range="{{stores}}" value="{{storeIndex < 0 ? 0 : storeIndex}}" bindchange="onStoreChange">
-      <view class="{{form.store ? '' : 'picker-placeholder'}}">{{form.store || '请选择预约门店'}}</view>
-    </picker>
-    <view wx:if="{{editMode || isBeauty}}" class="picker picker-locked">{{form.store || stores[storeIndex]}}</view>
-    <view wx:if="{{isBeauty && !editMode}}" class="tip light" style="margin-top:4rpx;">美容服务仅限横岗店</view>
+    <block wx:if="{{form.category === 'tnr'}}">
+      <view wx:if="{{tnrStoreCard}}" class="store-card selected">
+        <view class="store-kicker">{{tnrStoreKicker}}</view>
+        <view class="store-card-title">{{tnrStoreCard.title}}</view>
+        <view class="store-card-addr">{{tnrStoreCard.address}}</view>
+        <view class="store-card-note">手术和复查都在这家店。</view>
+      </view>
+      <block wx:if="{{!editMode && tnrStoreMissing}}">
+        <view class="sub">这份申请没有登记门店，请选择。</view>
+        <view
+          wx:for="{{storeCards}}"
+          wx:key="value"
+          class="store-card {{form.store === item.value ? 'selected' : ''}}"
+          data-value="{{item.value}}"
+          bindtap="onPickTnrStore"
+        >
+          <view class="store-card-title">{{item.title}}</view>
+          <view class="store-card-addr">{{item.address}}</view>
+        </view>
+      </block>
+      <view
+        wx:if="{{!editMode && tnrStoreCard && tnrAppStore}}"
+        class="store-change"
+        bindtap="onRequestStoreChange"
+      >{{storeOverrideAck ? '改回申请门店' : '需要更换门店'}}</view>
+      <view wx:if="{{editMode && !tnrStoreCard}}" class="picker picker-locked">{{form.store}}</view>
+    </block>
+    <block wx:else>
+      <picker wx:if="{{!editMode && !isBeauty}}" class="picker" mode="selector" range="{{stores}}" value="{{storeIndex < 0 ? 0 : storeIndex}}" bindchange="onStoreChange">
+        <view class="{{form.store ? '' : 'picker-placeholder'}}">{{form.store || '请选择预约门店'}}</view>
+      </picker>
+      <view wx:if="{{editMode || isBeauty}}" class="picker picker-locked">{{form.store || stores[storeIndex]}}</view>
+      <view wx:if="{{isBeauty && !editMode}}" class="tip light" style="margin-top:4rpx;">美容服务仅限横岗店</view>
+    </block>
 
     <!-- 预约日期 -->
     <view class="label">预约日期</view>

@@ -63,14 +63,14 @@ def _detail(response) -> str:
     return str(detail)
 
 
-def _application(db, nickname: str) -> Application:
+def _application(db, nickname: str, store: str = DH) -> Application:
     row = Application(
         applicant_name="测试申请人",
         phone="13800001111",
         address="深圳",
         cat_nickname=nickname,
         cat_gender="female",
-        clinic_store=DH,
+        clinic_store=store,
         status="approved",
         wechat_openid=OPENID,
     )
@@ -193,7 +193,7 @@ def test_http_create_and_update():
     try:
         rejected_app = _application(db, "拒绝用")
         dh_app = _application(db, "东环成功")
-        hg_app = _application(db, "横岗成功")
+        hg_app = _application(db, "横岗成功", HG)
         legacy = Appointment(
             category="tnr", status="pending", service_name="TNR 手术安排",
             customer_name="历史申请人", phone="13800003333", pet_name="原早场",

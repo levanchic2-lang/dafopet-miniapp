@@ -112,7 +112,11 @@ const resolved = draft.resolvePersonalPrefill({
 assert.strictEqual(resolved.patch.applicant_name, "新名");
 assert.strictEqual(resolved.patch.phone, "13900002222");
 assert.strictEqual(resolved.patch.id_number, "110101199002021234");
-assert.strictEqual(resolved.patch.clinic_store, "大风动物医院（横岗店）");
+assert.strictEqual(resolved.patch.clinic_store, undefined);
+assert.strictEqual(draft.blankForm().clinic_store, "");
+assert.strictEqual(draft.restoreStore("大风动物医院（东环店）", 0), "");
+assert.strictEqual(draft.restoreStore("东环店", 1), "大风动物医院（东环店）");
+assert.strictEqual(draft.restoreStore("横岗店", 2), "大风动物医院（横岗店）");
 assert.strictEqual(resolved.idConsent, false);
 assert.strictEqual(resolved.handFill, true);
 assert.strictEqual(resolved.patch.cat_nickname, undefined);
@@ -150,6 +154,7 @@ const unbound = draft.resolvePersonalPrefill({
 });
 assert.strictEqual(unbound.patch.applicant_name, "上次");
 assert.strictEqual(unbound.patch.id_number, "110101199001011234");
+assert.strictEqual(unbound.patch.clinic_store, undefined);
 assert.strictEqual(unbound.structured.districtName, "罗湖区");
 assert.strictEqual(unbound.idConsent, false);
 assert.ok(!JSON.stringify(unbound).includes("不该出现的猫"));

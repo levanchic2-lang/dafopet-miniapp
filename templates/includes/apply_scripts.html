@@ -14,6 +14,57 @@ const STATUS_ZH = {
 function statusLabel(code) {
  return STATUS_ZH[code] || code;
 }
+function escHtml(value) {
+ return String(value || "").replace(/[&<>"']/g, (ch) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+ }[ch]));
+}
+function storeAreaWarning(district, storeValue) {
+ const text = String(district || "");
+ const store = String(storeValue || "");
+ const longhua = text.indexOf("龙华区") >= 0 || text.indexOf("龙华新区") >= 0;
+ const longgang = text.indexOf("龙岗区") >= 0;
+ if ((longhua && longgang) || !store) return "";
+ if (longhua && store.indexOf("横岗") >= 0) return "地址在龙华区，您选的是横岗店。请再核对门店地址。";
+ if (longgang && store.indexOf("东环") >= 0) return "地址在龙岗区，您选的是东环店。请再核对门店地址。";
+ return "";
+}
+function refreshStoreHint() {
+ const hint = document.getElementById("storeAreaHint");
+ const storeValue = (document.getElementById("clinic_store") || {}).value || "";
+ const districtEl = document.getElementById("addr_district");
+ const district = districtEl && districtEl.value ? districtEl.value.trim() : "";
+ const warn = storeAreaWarning(district, storeValue);
+ if (!hint) return;
+ hint.hidden = !warn;
+ hint.textContent = warn;
+}
+document.querySelectorAll(".store-card").forEach((btn) => {
+ btn.addEventListener("click", () => {
+  document.querySelectorAll(".store-card").forEach((item) => item.classList.remove("selected"));
+  btn.classList.add("selected");
+  const input = document.getElementById("clinic_store");
+  if (input) input.value = btn.getAttribute("data-store") || "";
+  refreshStoreHint();
+ });
+});
+document.addEventListener("change", (ev) => {
+ if (ev.target && ev.target.id === "addr_district") refreshStoreHint();
+});
+const storeConfirm = document.getElementById("storeConfirm");
+const storeConfirmBack = document.getElementById("storeConfirmBack");
+const storeConfirmOk = document.getElementById("storeConfirmOk");
+if (storeConfirmBack) storeConfirmBack.addEventListener("click", () => {
+ window.__storeConfirmed = false;
+ if (storeConfirm) storeConfirm.hidden = true;
+});
+if (storeConfirmOk) storeConfirmOk.addEventListener("click", () => {
+ window.__storeConfirmed = true;
+ if (storeConfirm) storeConfirm.hidden = true;
+ const form = document.getElementById("f");
+ if (form && form.requestSubmit) form.requestSubmit();
+ else if (form) form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+});
 document.getElementById("f").addEventListener("submit", async (e) => {
  e.preventDefault();
  if (typeof window.__syncAddressField === "function") window.__syncAddressField();
@@ -28,6 +79,12 @@ document.getElementById("f").addEventListener("submit", async (e) => {
  const t = det && det.value ? det.value.trim() : "";
  if (!d || !s || !t) {
  out.innerHTML = '<div class="msg err">请选择区、街道，并填写详细地址。</div>';
+ return;
+ }
+ const storeInput = document.getElementById("clinic_store");
+ const storeValue = storeInput && storeInput.value ? storeInput.value.trim() : "";
+ if (!storeValue) {
+ out.innerHTML = '<div class="msg err">请选择预约门店。</div>';
  return;
  }
  const ageH = document.getElementById("age_estimate");
@@ -46,6 +103,25 @@ document.getElementById("f").addEventListener("submit", async (e) => {
  out.innerHTML = '<div class="msg err">地址总长度不能超过 500 字，请缩短详细地址。</div>';
  return;
  }
+ if (!window.__storeConfirmed) {
+  const card = document.querySelector('.store-card.selected');
+  const title = card ? card.getAttribute("data-title") : storeValue;
+  const address = card ? card.getAttribute("data-address") : "";
+  const warn = storeAreaWarning(d, storeValue);
+  const lines = [title, address, "手术和复查都在这家店。"];
+  if (warn) lines.push(warn);
+  const box = document.getElementById("storeConfirm");
+  const text = document.getElementById("storeConfirmText");
+  if (box && text) {
+   text.textContent = lines.filter(Boolean).join("\n");
+   box.hidden = false;
+   return;
+  }
+ }
+ window.__storeConfirmed = false;
+ const chosen = document.querySelector(".store-card.selected");
+ const chosenTitle = chosen ? (chosen.getAttribute("data-title") || "") : "";
+ const chosenAddress = chosen ? (chosen.getAttribute("data-address") || "") : "";
  const fd = new FormData(e.target);
  fd.set("agree_ear_tip", e.target.agree_ear_tip.checked ? "true" : "false");
  fd.set("agree_no_pet_fraud", e.target.agree_no_pet_fraud.checked ? "true" : "false");
@@ -65,8 +141,16 @@ document.getElementById("f").addEventListener("submit", async (e) => {
  html += "<strong>您无需在此页继续操作。</strong>审核结果会以登记方式通知；带猫到院、手术与术后展示由医院在系统中登记。";
  html += "</p>";
  }
+ if (chosenTitle) {
+  html += "<p style='margin-top:0.75rem;line-height:1.7;'><strong>" + escHtml(chosenTitle) + "</strong><br>" + escHtml(chosenAddress) + "<br>手术和复查都在这家店。</p>";
+ }
  out.innerHTML = html;
  e.target.reset();
+ document.querySelectorAll(".store-card").forEach((item) => item.classList.remove("selected"));
+ const storeField = document.getElementById("clinic_store");
+ if (storeField) storeField.value = "";
+ const hint = document.getElementById("storeAreaHint");
+ if (hint) { hint.hidden = true; hint.textContent = ""; }
  if (typeof window.__resetAgeEstimateUI === "function") window.__resetAgeEstimateUI();
  if (typeof window.__resetAddressCascade === "function") window.__resetAddressCascade();
  const loc = document.getElementById("locText");
