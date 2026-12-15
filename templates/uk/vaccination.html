@@ -252,6 +252,9 @@
     </h1>
   </div>
   <div class="actions">
+    {% if is_edit and pet %}
+    <a href="/admin/pets/{{ pet.id }}/vaccine-booklet" target="_blank" rel="noopener" class="uk-btn sm">预览本</a>
+    {% endif %}
     {% if is_edit and vacc.invoice_id %}
     <a href="/admin/invoices/{{ vacc.invoice_id }}" class="uk-btn ghost sm">查看收费单</a>
     {% endif %}
