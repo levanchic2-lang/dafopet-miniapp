@@ -802,6 +802,13 @@
 
     {# ─── 疫苗驱虫 ─── #}
     <div class="uk-tab-content {% if active_tab=='vaccines' %}active{% endif %}" data-tab-content="vaccines">
+      {% if active_pet %}
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 0 22px;">
+        <a class="uk-btn sm" target="_blank" rel="noopener" href="/admin/pets/{{ active_pet.id }}/vaccine-booklet">预览电子疫苗本</a>
+        <a class="uk-btn sm" target="_blank" rel="noopener" href="/admin/pets/{{ active_pet.id }}/deworming-booklet">预览电子驱虫本</a>
+        <span style="font-family:var(--font-serif); font-style:italic; font-size:9pt; letter-spacing:1px; color:var(--ink-3);">当前宠物 · {{ active_pet.name or '未命名' }}</span>
+      </div>
+      {% endif %}
       {% if vaccinations %}
       <h3 class="uk-h3" style="margin:0 0 10px;">疫苗记录</h3>
       <table class="uk-tbl-tab">

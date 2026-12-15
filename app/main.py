@@ -33977,6 +33977,66 @@ def _ensure_vaccine_consent_task(
     return task, True, "created"
 
 
+def _health_booklet_page(request: Request, db: Session, pet_id: int, kind: str, as_pdf: bool):
+    """当前宠物的电子疫苗本 / 电子驱虫本。员工登录，并沿用客户页的门店限制。"""
+    require_admin(request)
+    from app.services.health_booklets import (
+        build_deworming_booklet,
+        build_vaccine_booklet,
+        booklet_pdf_filename,
+        render_booklet_html,
+        render_booklet_pdf,
+    )
+
+    pet = db.get(Pet, pet_id)
+    if pet is None:
+        raise HTTPException(status_code=404, detail="宠物不存在")
+    _assert_store_access(request, pet.store or "")
+    if kind == "vaccine":
+        data = build_vaccine_booklet(db, pet)
+        stem = "vaccine"
+    else:
+        data = build_deworming_booklet(db, pet)
+        stem = "deworming"
+    data["download_url"] = f"/admin/pets/{pet.id}/{stem}-booklet.pdf"
+    html = render_booklet_html(data, for_pdf=as_pdf)
+    if not as_pdf:
+        return HTMLResponse(html, headers={"Cache-Control": "private, no-store"})
+    try:
+        pdf_bytes = render_booklet_pdf(html)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    filename = booklet_pdf_filename(data["title"], data["pet_name"])
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": exam_report_content_disposition("attachment", filename),
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.get("/admin/pets/{pet_id}/vaccine-booklet", response_class=HTMLResponse)
+async def admin_vaccine_booklet(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    return _health_booklet_page(request, db, pet_id, "vaccine", False)
+
+
+@app.get("/admin/pets/{pet_id}/vaccine-booklet.pdf")
+async def admin_vaccine_booklet_pdf(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    return _health_booklet_page(request, db, pet_id, "vaccine", True)
+
+
+@app.get("/admin/pets/{pet_id}/deworming-booklet", response_class=HTMLResponse)
+async def admin_deworming_booklet(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    return _health_booklet_page(request, db, pet_id, "deworming", False)
+
+
+@app.get("/admin/pets/{pet_id}/deworming-booklet.pdf")
+async def admin_deworming_booklet_pdf(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    return _health_booklet_page(request, db, pet_id, "deworming", True)
+
+
 @app.get("/admin/vaccinations", response_class=HTMLResponse)
 async def admin_vaccinations_list(
     request: Request, db: Session = Depends(get_db),
