@@ -83,6 +83,8 @@ DEFINITION_KEYS = [
     "operations.walk_in_registration_count",
     "operations.grooming_order_count",
     "operations.hospitalization_admit_count",
+    "operations.prescription_hospitalization_count",
+    "operations.prescription_hospitalization_days",
     "operations.anesthesia_order_count",
     "operations.vaccination_count",
     "operations.deworming_count",

@@ -63,12 +63,37 @@ Page({
     });
     const grandTotal = rows.reduce((sum, row) => sum + number(row.subtotal), 0).toFixed(2); this.setData({ rows, grandTotal });
   },
+  async confirmExistingStay(rows) {
+    const hasStay = rows.some(row => ((row.item && row.item.name) || "").replace(/\u3000/g, " ").trim() === "住院");
+    if (!hasStay) return true;
+    let message = "";
+    try {
+      const check = await staffGet(`/api/staff-miniapp/visits/${this.data.id}/prescription-hospitalization-check`);
+      if (check && check.has_existing) message = check.message || "这只动物已有住院单。请确认不要重复开「住院」。仍可保存。";
+    } catch (e) {
+      message = "暂时无法确认是否已有住院单。如果这只动物已经在住院，请不要重复开「住院」。仍可继续。";
+    }
+    if (!message) return true;
+    const go = await new Promise(resolve => {
+      wx.showModal({
+        title: "已有住院单",
+        content: message + "仍要继续开单吗？",
+        confirmText: "继续开单",
+        cancelText: "返回修改",
+        success: res => resolve(!!(res && res.confirm)),
+        fail: () => resolve(false)
+      });
+    });
+    return go;
+  },
   async submitOrder() {
     const rows = this.data.rows;
     if (!rows.length || rows.some(x => !x.order_type)) { wx.showToast({ title: "请完成所有项目的开单类型", icon: "none" }); return; }
     if (rows.some(x => x.order_type === "prescription") && !this.data.vetName.trim()) { wx.showToast({ title: "处方必须填写医生", icon: "none" }); return; }
     const incomplete = rows.find(x => x.order_type === "prescription" && !x.item.is_service && (!x.drug_type || number(x.dose_amount) <= 0 || number(x.times_per_day) <= 0 || number(x.duration_days) <= 0));
     if (incomplete) { wx.showToast({ title: `请完善 ${incomplete.item.name} 的用法`, icon: "none" }); return; }
+    const go = await this.confirmExistingStay(rows);
+    if (!go) return;
     this.setData({ submitting: true });
     try {
       const items = rows.map(({ item, key, typeLabel, subtotal, totalTimes, quantityEdited, ...row }) => row);

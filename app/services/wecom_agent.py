@@ -650,6 +650,11 @@ def tool_create_prescription_draft(
     pet = db.get(Pet, v.pet_id) if v.pet_id else None
     lines = [f"✋ 即将开处方（草稿 · 不扣库存不收款）：",
              f"病历 #{vid}（{pet.name if pet else '宠物'}）"]
+    if any((c.get("drug_name") or "").replace("\u3000", " ").strip() == "住院" for c in cleaned):
+        from app.services.prescription_hospitalization import overlap_message, find_existing_hospitalizations
+        notice = overlap_message(find_existing_hospitalizations(db, v.pet_id, vid))
+        if notice:
+            lines.append(notice + "确认后仍只保存处方草稿，不会新建住院单。")
     for i, c in enumerate(cleaned, 1):
         lines.append(
             f"  {i}. {c['drug_name']}：单次 {c['dose_amount']}{c['dose_unit']}"

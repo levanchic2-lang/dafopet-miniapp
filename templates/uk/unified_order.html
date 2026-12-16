@@ -349,8 +349,29 @@
     const response=await fetch('/api/unified-order-templates/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await response.json();
     alert(data.ok?'模板已保存':(data.error||'模板保存失败'));
   });
+  const rxHospPetId = {{ (pet.id if pet else 0) or 0 }};
+  const rxHospVisitId = {{ visit.id }};
   document.getElementById('uoForm').addEventListener('submit', e => {
     if(!rows.length || rows.some(r=>!r.order_type)){e.preventDefault();alert('请完成所有品目的开单归属');return;}
+    const form = document.getElementById('uoForm');
+    const hasStay = rows.some(row => ((row.item && row.item.name) || '').replace(/\u3000/g,' ').trim() === '住院');
+    if(hasStay && form.dataset.rxHospOk !== '1'){
+      e.preventDefault();
+      fetch(`/api/prescription-hospitalization-check?pet_id=${rxHospPetId}&visit_id=${rxHospVisitId}`)
+        .then(r => r.json())
+        .then(data => {
+          if(data && data.has_existing && !confirm((data.message || '这只动物已有住院单。') + '\n\n仍要继续开单吗？')) return;
+          form.dataset.rxHospOk = '1';
+          if(form.requestSubmit) form.requestSubmit();
+          else form.submit();
+        })
+        .catch(() => {
+          form.dataset.rxHospOk = '1';
+          if(form.requestSubmit) form.requestSubmit();
+        });
+      return;
+    }
+    form.dataset.rxHospOk = '';
     rows.forEach(syncPrescriptionQuantity);
     document.getElementById('itemsJson').value=JSON.stringify(rows.map(({item,quantityEdited,...row})=>row));
     const btn=document.getElementById('submitBtn'); btn.disabled=true; btn.textContent='正在生成…';
