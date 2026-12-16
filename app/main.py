@@ -23843,6 +23843,20 @@ async def api_staff_miniapp_unified_order_context(
     }
 
 
+@app.get("/api/staff-miniapp/visits/{visit_id}/prescription-hospitalization-check")
+async def api_staff_miniapp_prescription_hospitalization_check(
+    visit_id: int, request: Request, db: Session = Depends(get_db),
+):
+    """员工端开单前查询。不拦截保存。"""
+    user = _staff_miniapp_user(request, db)
+    visit = db.get(Visit, visit_id)
+    if not visit or not visit.pet_id:
+        raise HTTPException(404, "病例不存在")
+    pet = _staff_pet_record(db, user, visit.pet_id)
+    from app.services.prescription_hospitalization import overlap_payload
+    return overlap_payload(db, pet.id, visit.id)
+
+
 @app.get("/api/staff-miniapp/unified-order/items")
 async def api_staff_miniapp_unified_order_items(
     request: Request, q: str = Query(""), db: Session = Depends(get_db),
@@ -41413,6 +41427,70 @@ async def admin_inpatient_cancel(hosp_id: int, request: Request,
     return RedirectResponse(f"/admin/inpatient/{hosp_id}?msg=已取消", status_code=303)
 
 
+@app.get("/api/prescription-hospitalization-check")
+async def api_prescription_hospitalization_check(
+    request: Request, db: Session = Depends(get_db),
+    pet_id: int = 0, visit_id: int = 0,
+):
+    """开方前查询这只动物是否已有住院单。不拦截保存。"""
+    require_admin(request)
+    if visit_id:
+        visit = db.get(Visit, visit_id)
+        if visit:
+            _assert_store_access(request, visit.store)
+            if not pet_id:
+                pet_id = visit.pet_id or 0
+    if pet_id:
+        pet = db.get(Pet, pet_id)
+        if pet:
+            _assert_store_access(request, pet.store)
+    from app.services.prescription_hospitalization import overlap_payload
+    return overlap_payload(db, pet_id or None, visit_id or None)
+
+
+def _prescription_hospitalization_board_rows(db: Session, wb_store: str, q_text: str):
+    """住院页「处方住院」：门店权限与住院看板一致。返回 (本页行, 门店合计, 是否被截断)。"""
+    from types import SimpleNamespace
+    from app.services.prescription_hospitalization import load_prescription_hospitalization_lines
+
+    lines = load_prescription_hospitalization_lines(db)
+    in_store = []
+    for line in lines:
+        store = _store_short(line.store_raw)
+        if wb_store and store != wb_store:
+            continue
+        in_store.append((line, store))
+    shown = in_store
+    needle = (q_text or "").strip().lower()
+    if needle:
+        shown = []
+        for line, store in in_store:
+            blob = " ".join((
+                line.pet_name, line.customer_name, line.customer_phone,
+                str(line.prescription_id),
+            )).lower()
+            if needle in blob:
+                shown.append((line, store))
+    truncated = len(shown) > 300
+    rows = []
+    for line, store in shown[:300]:
+        rows.append(SimpleNamespace(
+            pet_name=line.pet_name or "未命名",
+            customer_name=line.customer_name,
+            customer_phone=line.customer_phone,
+            customer_id=line.customer_id,
+            pet_id=line.pet_id,
+            store=store or "—",
+            prescribed_date=line.prescribed_date,
+            days=line.quantity,
+            amount=line.amount,
+            prescription_id=line.prescription_id,
+            visit_id=line.visit_id,
+            formal_hosp_id=line.formal_hosp_id,
+        ))
+    return rows, len(in_store), truncated
+
+
 @app.get("/admin/inpatient", response_class=HTMLResponse)
 async def admin_inpatient_board(request: Request, db: Session = Depends(get_db),
                                    status: str = "admitted", store: str = "",
@@ -41431,16 +41509,15 @@ async def admin_inpatient_board(request: Request, db: Session = Depends(get_db),
         store_values.append(_STORE_FULL_TO_SHORT[wb_store])
     if _auto_close_due_hospitalizations(db, store_values):
         db.commit()
-    query = db.query(Hospitalization)
-    if status in ("admitted", "discharged", "cancelled"):
-        query = query.filter(Hospitalization.status == status)
-    else:
+    if status not in ("admitted", "discharged", "cancelled", "rx"):
         status = "admitted"
-        query = query.filter(Hospitalization.status == "admitted")
+    query = db.query(Hospitalization)
+    if status != "rx":
+        query = query.filter(Hospitalization.status == status)
     if wb_store:
         query = query.filter(Hospitalization.store == wb_store)
     q_text = (q or "").strip()
-    if q_text:
+    if q_text and status != "rx":
         pet_ids = db.query(Pet.id).filter(Pet.name.ilike(f"%{q_text}%"))
         cust_ids = db.query(Customer.id).filter(or_(
             Customer.name.ilike(f"%{q_text}%"), Customer.phone.ilike(f"%{q_text}%"),
@@ -41448,11 +41525,16 @@ async def admin_inpatient_board(request: Request, db: Session = Depends(get_db),
         query = query.filter(or_(
             Hospitalization.pet_id.in_(pet_ids), Hospitalization.customer_id.in_(cust_ids),
         ))
-    rows = query.order_by(Hospitalization.admitted_at.desc(), Hospitalization.id.desc()).limit(300).all()
+    rows = []
+    if status != "rx":
+        rows = query.order_by(Hospitalization.admitted_at.desc(), Hospitalization.id.desc()).limit(300).all()
     count_q = db.query(Hospitalization.status, func.count(Hospitalization.id))
     if wb_store:
         count_q = count_q.filter(Hospitalization.store == wb_store)
     counts = dict(count_q.group_by(Hospitalization.status).all())
+    rx_rows, rx_count, rx_truncated = _prescription_hospitalization_board_rows(
+        db, wb_store, q_text if status == "rx" else "",
+    )
     return templates.TemplateResponse(request, "uk/inpatient.html", {
         "request": request, "rows": rows, "status": status, "q": q_text,
         "status_zh": _HOSP_STATUS_ZH,
@@ -41460,6 +41542,7 @@ async def admin_inpatient_board(request: Request, db: Session = Depends(get_db),
         "calc_days": _calc_hosp_days,
         "calc_billable_days": _calc_hosp_billable_days,
         "now": datetime.utcnow(), "counts": counts,
+        "rx_rows": rx_rows, "rx_count": rx_count, "rx_truncated": rx_truncated,
         "title": "住院管理",
     })
 

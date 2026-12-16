@@ -166,6 +166,8 @@
     content: "＋ "; color: var(--ink-3); font-weight: 400;
   }
   details.rx-tpl[open] summary::before { content: "− "; }
+  .rx-hosp-warn{display:none;margin:0 0 14px;padding:12px 14px;border-left:3px solid var(--accent-amber);background:#fbf6ef;color:var(--accent-amber);font-size:13px;line-height:1.6}
+  .rx-hosp-warn.show{display:block}
 </style>
 {% endblock %}
 
@@ -179,6 +181,7 @@
   </h1>
   <div class="meta">{{ today }}</div>
 </div>
+<div id="rx-hosp-warn" class="rx-hosp-warn"></div>
 
 <form method="post" action="{% if is_edit %}/admin/prescriptions/{{ presc.id }}/edit{% else %}/admin/prescriptions/create{% endif %}" id="rx-form">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
@@ -537,6 +540,71 @@ if (_editItems && _editItems.length) {
 {% else %}
 addRow();
 {% endif %}
+</script>
+<script>
+(function(){
+  var form = document.getElementById('rx-form');
+  var box = document.getElementById('rx-hosp-warn');
+  if (!form || !box) return;
+  var timer = null;
+  var cache = {};
+  function hasHospItem(){
+    return Array.prototype.some.call(form.querySelectorAll('.rx-drug-input'), function(el){
+      return (el.value || '').replace(/\u3000/g, ' ').trim() === '住院';
+    });
+  }
+  function ids(){
+    var pet = form.querySelector('[name="pet_id"]');
+    var visit = form.querySelector('[name="visit_id"]');
+    return { pet: pet ? (pet.value || '0') : '0', visit: visit ? (visit.value || '0') : '0' };
+  }
+  function paint(data){
+    if (data && data.has_existing && data.message){
+      box.textContent = data.message;
+      box.classList.add('show');
+    } else {
+      box.textContent = '';
+      box.classList.remove('show');
+    }
+  }
+  function check(){
+    if (!hasHospItem()){ paint(null); return Promise.resolve(null); }
+    var id = ids();
+    var key = id.pet + ':' + id.visit;
+    if (cache[key]){ paint(cache[key]); return Promise.resolve(cache[key]); }
+    return fetch('/api/prescription-hospitalization-check?pet_id=' + encodeURIComponent(id.pet) + '&visit_id=' + encodeURIComponent(id.visit))
+      .then(function(r){ return r.json(); })
+      .then(function(data){ cache[key] = data || {}; paint(cache[key]); return cache[key]; })
+      .catch(function(){ paint(null); return null; });
+  }
+  function schedule(){ clearTimeout(timer); timer = setTimeout(check, 180); }
+  form.addEventListener('input', schedule);
+  form.addEventListener('click', function(e){
+    if (e.target && (e.target.classList.contains('rx-rm') || e.target.closest('.rx-rm'))) schedule();
+  });
+  if (typeof pickDrug === 'function'){
+    var origPick = pickDrug;
+    pickDrug = function(){ var result = origPick.apply(this, arguments); schedule(); return result; };
+  }
+  if (typeof applyPrefill === 'function'){
+    var origFill = applyPrefill;
+    applyPrefill = function(){ var result = origFill.apply(this, arguments); schedule(); return result; };
+  }
+  form.addEventListener('submit', function(e){
+    if (form.dataset.rxHospOk === '1'){ form.dataset.rxHospOk = ''; return; }
+    if (!hasHospItem()) return;
+    e.preventDefault();
+    check().then(function(data){
+      if (data && data.has_existing){
+        if (!confirm((data.message || '这只动物已有住院单。') + '\n\n仍要保存吗？')) return;
+      }
+      form.dataset.rxHospOk = '1';
+      if (form.requestSubmit) form.requestSubmit();
+      else form.submit();
+    });
+  });
+  schedule();
+})();
 </script>
 
 {% endblock %}

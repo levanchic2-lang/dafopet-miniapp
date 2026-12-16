@@ -18,6 +18,11 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services.prescription_hospitalization import (
+    countable_prescription_hospitalizations,
+    hundredths_to_days,
+    load_prescription_hospitalization_lines,
+)
 from app.models import (
     AnesthesiaOrder,
     AuditLog,
@@ -412,6 +417,13 @@ def _assemble(db: Session, d0: date, d1: date, store_filter: str, grain: str) ->
         if day is None or not (d0 <= day <= d1):
             continue
         hospitalizations.append(_Row(day, _canonical_store(row.store)))
+    prescription_hospitalizations = []
+    for row in countable_prescription_hospitalizations(load_prescription_hospitalization_lines(db)):
+        if row.day is None or not (d0 <= row.day <= d1):
+            continue
+        prescription_hospitalizations.append(_Row(
+            row.day, _canonical_store(row.store_raw), days_hundredths=row.day_hundredths,
+        ))
     anesthesia = _dated_rows(
         db.query(
             AnesthesiaOrder.anesth_date, AnesthesiaOrder.store, AnesthesiaOrder.status,
@@ -515,6 +527,7 @@ def _assemble(db: Session, d0: date, d1: date, store_filter: str, grain: str) ->
         "walk_in_registration": _store_view(walk_ins, store_filter),
         "grooming_order": _store_view(grooming, store_filter),
         "hospitalization_admit": _store_view(hospitalizations, store_filter),
+        "prescription_hospitalization": _store_view(prescription_hospitalizations, store_filter),
         "anesthesia_order": _store_view(anesthesia, store_filter),
         "vaccination": _store_view(vaccinations, store_filter),
         "deworming": _store_view(dewormings, store_filter),
@@ -536,6 +549,7 @@ def _assemble(db: Session, d0: date, d1: date, store_filter: str, grain: str) ->
     _fill_count(accs, views["walk_in_registration"], "walk_in", grain, d0, d1)
     _fill_count(accs, views["grooming_order"], "grooming", grain, d0, d1)
     _fill_count(accs, views["hospitalization_admit"], "hosp", grain, d0, d1)
+    _fill_prescription_hospitalization(accs, views["prescription_hospitalization"], grain, d0, d1)
     _fill_count(accs, views["anesthesia_order"], "anesth", grain, d0, d1)
     _fill_count(accs, views["vaccination"], "vacc", grain, d0, d1)
     _fill_count(accs, views["deworming"], "deworm", grain, d0, d1)
@@ -626,6 +640,15 @@ def _fill_count(accs, view, field, grain, d0, d1):
             accs[key][field] += 1
 
 
+def _fill_prescription_hospitalization(accs, view, grain, d0, d1):
+    if view["mode"] != "count":
+        return
+    for row in view["chosen"]:
+        if d0 <= row.day <= d1 and (key := _key_for(row.day, grain)) in accs:
+            accs[key]["rx_hosp_count"] += 1
+            accs[key]["rx_hosp_days_hundredths"] += int(getattr(row, "days_hundredths", 0) or 0)
+
+
 def _fill_count_cents(accs, view, count_field, cents_field, grain, d0, d1):
     if view["mode"] != "count":
         return
@@ -695,6 +718,12 @@ def _render_period(acc, start, end, monday, customer_ids, first_info, store_filt
             "walk_in_registration_count": _optional_count(views["walk_in_registration"], acc["walk_in"]),
             "grooming_order_count": _optional_count(views["grooming_order"], acc["grooming"]),
             "hospitalization_admit_count": _optional_count(views["hospitalization_admit"], acc["hosp"]),
+            "prescription_hospitalization_count": _optional_count(
+                views["prescription_hospitalization"], acc["rx_hosp_count"],
+            ),
+            "prescription_hospitalization_days": _optional_days(
+                views["prescription_hospitalization"], acc["rx_hosp_days_hundredths"],
+            ),
             "anesthesia_order_count": _optional_count(views["anesthesia_order"], acc["anesth"]),
             "vaccination_count": _optional_count(views["vaccination"], acc["vacc"]),
             "deworming_count": _optional_count(views["deworming"], acc["deworm"]),
@@ -748,6 +777,12 @@ def _optional_count(view, count):
     return int(count)
 
 
+def _optional_days(view, hundredths):
+    if view["mode"] != "count":
+        return None
+    return hundredths_to_days(hundredths)
+
+
 def _new_acc():
     return {
         "paid_count": 0,
@@ -767,6 +802,8 @@ def _new_acc():
         "walk_in": 0,
         "grooming": 0,
         "hosp": 0,
+        "rx_hosp_count": 0,
+        "rx_hosp_days_hundredths": 0,
         "anesth": 0,
         "vacc": 0,
         "deworm": 0,
@@ -791,6 +828,7 @@ def _add_acc(total, part):
         "wallet_recharge_cents", "wallet_refund_cents", "deposit_in_cents",
         "deposit_refund_cents", "cancelled_count", "cancelled_cents",
         "refunded_count", "refunded_cents", "walk_in", "grooming", "hosp",
+        "rx_hosp_count", "rx_hosp_days_hundredths",
         "anesth", "vacc", "deworm", "package_count", "package_cents",
         "redeem", "native",
     ):
@@ -966,6 +1004,7 @@ def _metric_quality(views: dict) -> dict:
         "walk_in_registration": "到店挂号",
         "grooming_order": "美容单",
         "hospitalization_admit": "住院入院",
+        "prescription_hospitalization": "处方住院",
         "anesthesia_order": "麻醉单",
         "vaccination": "疫苗记录",
         "deworming": "驱虫记录",
@@ -1076,7 +1115,20 @@ def _definitions() -> dict:
             "这张表从 2026-11-04 才开始有数据，更早的区间会接近 0，不能当成历史挂号量。"
         ),
         "operations.grooming_order_count": "美容单张数，按 groom_date，排除 voided 和 cancelled。不是美容收入；收入看收费类型里的美容。",
-        "operations.hospitalization_admit_count": "住院入院数。按 admitted_at 的北京日，排除 cancelled。含在院和已出院，不是笼费金额。",
+        "operations.hospitalization_admit_count": (
+            "住院入院数。按 admitted_at 的北京日，排除 cancelled。含在院和已出院，不是笼费金额。"
+            "处方里直接开的项目「住院」不在这里，见 prescription_hospitalization_count。"
+        ),
+        "operations.prescription_hospitalization_count": (
+            "处方住院次数。病例处方里名称恰好是「住院」的明细，按处方计 1 次，不按行数计。"
+            "排除草稿和作废。开方日期入桶；开方日期为空时用病例就诊日，再没有则用处方创建时间的北京日。"
+            "同一病例已有未取消住院单时，这次不重复计入，避免和 hospitalization_admit_count 算两次。"
+            "猫住院、犬住院、住院部罐头、护理等级都不算。金额仍留在处方收入，不加进住院笼费。"
+        ),
+        "operations.prescription_hospitalization_days": (
+            "上述计入次数的处方里，「住院」行数量之和，数量就是天数。同一处方多行相加，仍只算 1 次。"
+            "同一病例已有未取消住院单的不计入。这不是笼费金额。"
+        ),
         "operations.anesthesia_order_count": (
             "麻醉单张数，手术的代理指标，不是完整手术台账。按 anesth_date，排除 voided 和 cancelled。"
             "不要把这个字段理解成手术完成台数。"
@@ -1117,6 +1169,7 @@ def _limitations() -> list[str]:
         "套餐售卖的 store 为空，不能按门店拆。接口在无法归属时返回 null，而不是 0。",
         "到店挂号从 2026-11-04 才开始落库，不能回看更早的挂号量。",
         "没有独立手术完成表。anesthesia_order_count 只是麻醉单，作为手术代理。",
+        "处方里开的项目「住院」只进入 prescription_hospitalization_count 和 prescription_hospitalization_days。同一病例已有未取消住院单时不重复计入。这些金额仍在处方收入里，不会改记到住院笼费，也不会从处方收入里扣除。",
         "新客和老客按系统内首次已付发票判断，不是客户档案创建日，也不是医院真实首次到院。",
         "金额在数据库里是 FLOAT。接口先按分四舍五入再输出元，和营收页的原始浮点相加可能差 1 分。",
         "整单退款会从原来的已付金额里消失，不会在退款当天记负数。作废支付没有单独的作废时间。",

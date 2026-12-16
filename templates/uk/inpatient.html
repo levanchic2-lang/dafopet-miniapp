@@ -10,7 +10,7 @@
 </style>
 <div class="il-bc">后台<span>/</span>住院管理</div>
 <div class="il-head">
-  <div><h1>住院管理</h1><p>查看住院中动物与历史住院记录</p></div>
+  <div><h1>住院管理</h1><p>{% if status == 'rx' %}处方里开了项目「住院」的记录。开方日期只表示处方开具当天，这里不生成住院单{% else %}查看住院中动物与历史住院记录{% endif %}</p></div>
   <div class="il-actions">
     {% if request.session.get('admin_role') == 'superadmin' %}<a class="il-btn ghost" href="/admin/inpatient/rates">体重费率管理</a>{% endif %}
     <a class="il-btn" href="/admin/inpatient/new">新建住院单</a>
@@ -20,10 +20,28 @@
 {% if request.query_params.get('msg') %}<div style="border-left:3px solid var(--accent-green);padding:10px 14px;background:#f5f9f6;margin-bottom:16px">{{ request.query_params.get('msg') }}</div>{% endif %}
 {% if request.session.get('admin_role') == 'superadmin' %}<div class="il-store">门店：<a href="?status={{ status }}&store=" class="{% if not wb_store %}active{% endif %}">全部</a><a href="?status={{ status }}&store=横岗店" class="{% if wb_store == '横岗店' %}active{% endif %}">横岗店</a><a href="?status={{ status }}&store=东环店" class="{% if wb_store == '东环店' %}active{% endif %}">东环店</a></div>{% elif wb_store %}<div class="il-store">当前门店：<b>{{ wb_store }}</b></div>{% endif %}
 <div class="il-tools">
-  <div class="il-tabs"><a class="{% if status == 'admitted' %}active{% endif %}" href="?status=admitted{% if wb_store %}&store={{ wb_store }}{% endif %}">住院中 <b>{{ counts.get('admitted',0) }}</b></a><a class="{% if status == 'discharged' %}active{% endif %}" href="?status=discharged{% if wb_store %}&store={{ wb_store }}{% endif %}">住院结束 <b>{{ counts.get('discharged',0) }}</b></a></div>
+  <div class="il-tabs"><a class="{% if status == 'admitted' %}active{% endif %}" href="?status=admitted{% if wb_store %}&store={{ wb_store }}{% endif %}">住院中 <b>{{ counts.get('admitted',0) }}</b></a><a class="{% if status == 'discharged' %}active{% endif %}" href="?status=discharged{% if wb_store %}&store={{ wb_store }}{% endif %}">住院结束 <b>{{ counts.get('discharged',0) }}</b></a><a class="{% if status == 'rx' %}active{% endif %}" href="?status=rx{% if wb_store %}&store={{ wb_store }}{% endif %}">处方住院 <b>{{ rx_count or 0 }}</b></a></div>
   <form class="il-search" method="get"><input type="hidden" name="status" value="{{ status }}"/>{% if wb_store %}<input type="hidden" name="store" value="{{ wb_store }}"/>{% endif %}<input name="q" value="{{ q }}" placeholder="客户、手机或宠物"/><button class="il-btn ghost" type="submit">搜索</button></form>
 </div>
-{% if rows %}
+{% if status == 'rx' %}
+<p class="il-sub" style="margin:-6px 0 16px;">只列出病例处方中的项目「住院」。金额仍在原处方收入里，不另计笼费。同一病例已有住院单的，标出后不重复计入次数和天数。草稿和作废处方不在这里。</p>
+{% if rx_rows %}
+<table class="il-table"><thead><tr><th>动物</th><th>门店</th><th>开方日期</th><th>住院天数</th><th>金额</th><th>处方</th><th>标记</th></tr></thead><tbody>
+{% for row in rx_rows %}
+<tr>
+  <td><div class="il-name">{% if row.customer_id and row.pet_id %}<a href="/admin/customers/{{ row.customer_id }}?pet_id={{ row.pet_id }}">{{ row.pet_name }}</a>{% else %}{{ row.pet_name }}{% endif %}</div>{% if row.customer_name or row.customer_phone %}<div class="il-sub">{{ row.customer_name or '—' }}{% if row.customer_phone %} · {{ row.customer_phone }}{% endif %}</div>{% endif %}</td>
+  <td>{{ row.store }}</td>
+  <td class="il-num">{{ row.prescribed_date or '—' }}<div class="il-sub">开方日期</div></td>
+  <td class="il-num">{{ '%g'|format(row.days) }} 天</td>
+  <td class="il-num">¥{{ '%.2f'|format(row.amount) }}</td>
+  <td class="il-num"><a href="/admin/prescriptions/{{ row.prescription_id }}">#{{ row.prescription_id }}</a>{% if row.visit_id %}<div class="il-sub">病例 #{{ row.visit_id }}</div>{% endif %}</td>
+  <td>{% if row.formal_hosp_id %}<a href="/admin/inpatient/{{ row.formal_hosp_id }}">已有住院单</a>{% else %}<span class="il-sub">—</span>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% if rx_truncated %}<p class="il-sub" style="margin-top:12px;">只显示最近 300 条。</p>{% endif %}
+{% else %}<div class="il-empty">暂无处方住院。病例处方里开了项目「住院」后会出现在这里。</div>{% endif %}
+{% elif rows %}
 <table class="il-table"><thead><tr><th>住院记录</th><th>客户 / 宠物</th><th>门店</th><th>入住 / 开单日期</th><th>住院项目</th><th>天数</th><th>单价</th><th>合计</th><th style="text-align:right">操作</th></tr></thead><tbody>
 {% for h in rows %}
 {% set days = h.billing_days if h.status == 'discharged' and h.billing_mode in ['weight','simple'] else calc_billable_days(h.admitted_at, h.discharged_at or now, false) %}

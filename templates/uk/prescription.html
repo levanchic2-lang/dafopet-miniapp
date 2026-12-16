@@ -476,10 +476,41 @@
     {% if paid_amount and paid_amount > 0 %}<br/><span class="paid">已收款 ¥{{ '%.2f'|format(paid_amount) }}</span> · 作废时可选退到客户钱包{% endif %}
   </div>
   <div class="actions">
-    <form method="post" action="/admin/prescriptions/{{ p.id }}/copy-as-new" style="display:inline;">
+    {% set rxns = namespace(hosp=false) %}
+    {% for it in (p.items or []) %}
+      {% set dn = ((it.drug_name or '')|replace('　', ' ')|trim) %}
+      {% set inn = ((it.inventory_item.name or '')|replace('　', ' ')|trim) if it.inventory_item else '' %}
+      {% if dn == '住院' or inn == '住院' %}{% set rxns.hosp = true %}{% endif %}
+    {% endfor %}
+    <form method="post" action="/admin/prescriptions/{{ p.id }}/copy-as-new" style="display:inline;"
+          {% if rxns.hosp %}data-rx-hosp="1" data-pet="{{ p.pet_id or 0 }}" data-visit="{{ p.visit_id or 0 }}" onsubmit="return confirmCopyRxHosp(event, this)"{% endif %}>
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
       <button type="submit" class="uk-btn ghost sm">复制为新单</button>
     </form>
+    {% if rxns.hosp %}
+    <script>
+    function confirmCopyRxHosp(event, form) {
+      if (form.dataset.rxHospOk === '1') { form.dataset.rxHospOk = ''; return true; }
+      event.preventDefault();
+      var pet = form.getAttribute('data-pet') || '0';
+      var visit = form.getAttribute('data-visit') || '0';
+      fetch('/api/prescription-hospitalization-check?pet_id=' + encodeURIComponent(pet) + '&visit_id=' + encodeURIComponent(visit))
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data && data.has_existing && !confirm((data.message || '这只动物已有住院单。') + '\n\n仍要复制为新单吗？')) return;
+          form.dataset.rxHospOk = '1';
+          if (form.requestSubmit) form.requestSubmit();
+          else form.submit();
+        })
+        .catch(function () {
+          form.dataset.rxHospOk = '1';
+          if (form.requestSubmit) form.requestSubmit();
+          else form.submit();
+        });
+      return false;
+    }
+    </script>
+    {% endif %}
     {% if p.status != 'voided' %}
     <form method="post" action="/admin/prescriptions/{{ p.id }}/void" style="display:inline;" onsubmit="return confirmVoidWithRefund(this, {{ paid_amount or 0 }})">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
@@ -613,6 +644,12 @@ function confirmVoid(form) { return confirmVoidWithRefund(form, 0); }
           </div>
         </div>
       </div>
+
+      <style>
+        .rx-hosp-warn{display:none;margin:0 0 18px;padding:12px 14px;border-left:3px solid var(--accent-amber);background:#fbf6ef;color:var(--accent-amber);font-size:10.5pt;line-height:1.7}
+        .rx-hosp-warn.show{display:block}
+      </style>
+      <div id="rx-hosp-warn" class="rx-hosp-warn"></div>
 
       {# 药品明细 #}
       <div class="px-section">
@@ -1596,6 +1633,94 @@ function printFromPreview() { window.print(); }
   </div>
 </div>
 
+<script>
+(function(){
+  var form = document.getElementById('presc-form');
+  var box = document.getElementById('rx-hosp-warn');
+  if (!form || !box) return;
+  var timer = null;
+  var cache = {};
+  function names(){
+    return Array.prototype.map.call(form.querySelectorAll('input[name^="drug_name_"]'), function(el){
+      return (el.value || '').replace(/\u3000/g, ' ').trim();
+    });
+  }
+  function hasHospItem(){ return names().indexOf('住院') >= 0; }
+  function ids(){
+    var pet = form.querySelector('[name="pet_id"]');
+    var visit = form.querySelector('[name="visit_id"]');
+    return {
+      pet: pet ? (pet.value || '0') : '0',
+      visit: visit ? (visit.value || '0') : '0'
+    };
+  }
+  function paint(data){
+    if (data && data.has_existing && data.message){
+      box.textContent = data.message;
+      box.classList.add('show');
+      box.dataset.active = '1';
+    } else {
+      box.textContent = '';
+      box.classList.remove('show');
+      box.dataset.active = '0';
+    }
+  }
+  function check(){
+    if (!hasHospItem()){ paint(null); return Promise.resolve(null); }
+    var id = ids();
+    var key = id.pet + ':' + id.visit;
+    if (cache[key]){ paint(cache[key]); return Promise.resolve(cache[key]); }
+    return fetch('/api/prescription-hospitalization-check?pet_id=' + encodeURIComponent(id.pet) + '&visit_id=' + encodeURIComponent(id.visit))
+      .then(function(r){ return r.json(); })
+      .then(function(data){ cache[key] = data || {}; paint(cache[key]); return cache[key]; })
+      .catch(function(){ paint(null); return null; });
+  }
+  function schedule(){ clearTimeout(timer); timer = setTimeout(check, 180); }
+  form.addEventListener('input', function(e){
+    var name = (e.target && e.target.name) || '';
+    if (name.indexOf('drug_name_') === 0 || name === 'pet_id') schedule();
+  });
+  form.addEventListener('change', function(e){
+    var name = (e.target && e.target.name) || '';
+    if (name.indexOf('drug_name_') === 0 || name === 'pet_id') schedule();
+  });
+  form.addEventListener('click', function(e){
+    if (e.target && e.target.closest && e.target.closest('.del-btn')) schedule();
+  });
+  if (typeof selectInventoryItem === 'function'){
+    var orig = selectInventoryItem;
+    selectInventoryItem = function(){
+      var result = orig.apply(this, arguments);
+      schedule();
+      return result;
+    };
+  }
+  ['applyTemplate','copyLastPresc'].forEach(function(fn){
+    if (typeof window[fn] !== 'function') return;
+    var orig = window[fn];
+    window[fn] = function(){
+      var result = orig.apply(this, arguments);
+      if (result && typeof result.then === 'function') result.then(schedule);
+      else schedule();
+      return result;
+    };
+  });
+  form.addEventListener('submit', function(e){
+    if (form.dataset.rxHospOk === '1'){ form.dataset.rxHospOk = ''; return; }
+    if (!hasHospItem()) return;
+    e.preventDefault();
+    check().then(function(data){
+      if (data && data.has_existing){
+        if (!confirm((data.message || '这只动物已有住院单。') + '\n\n仍要保存吗？')) return;
+      }
+      form.dataset.rxHospOk = '1';
+      if (form.requestSubmit) form.requestSubmit();
+      else form.submit();
+    });
+  });
+  schedule();
+})();
+</script>
 <div class="presc-modal-overlay" id="preview-modal" onclick="if(event.target===this) _hideModal('preview-modal')">
   <div class="presc-modal" style="width:820px;max-width:95vw;">
     <div id="preview-body"></div>

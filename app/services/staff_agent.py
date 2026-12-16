@@ -2538,6 +2538,9 @@ def ready_chat_line(kind: str, payload: dict) -> str:
         "deworming": "点确认后开驱虫，不自动收款。",
         "appointment": "点确认后写入日历，不开单、不收款、不扣库存。",
     }.get(kind, "点确认后才会写入。")]
+    notice = str(payload.get("rx_hosp_notice") or "").strip()
+    if notice:
+        notes.append(notice)
     visit_id = int(payload.get("visit_id") or 0)
     choices = payload.get("choices") or []
     if visit_id:
@@ -2906,6 +2909,8 @@ def _mutate_qty_or_price(kind: str, payload: dict, mode: str, number: float, tar
 
 def _stage_replacement(db, session, old: StaffAgentMessage, proposal: dict) -> str:
     kind = old.proposal_kind or proposal.get("kind") or ""
+    proposal["kind"] = kind
+    _attach_rx_hosp_notice(db, session, proposal)
     line = ready_chat_line(kind, proposal)
     proposal["summary"] = line
     proposal["display"] = "chat"
@@ -3067,12 +3072,38 @@ def record_lookup(db, session, text: str, reply: str, candidates: list[dict]) ->
     db.commit()
 
 
+def _attach_rx_hosp_notice(db, session, proposal: dict) -> None:
+    """对话里开「住院」时，确认句带上已有住院单。不禁止确认。"""
+    if (proposal.get("kind") or "") != "prescription":
+        return
+    items = [row for row in (proposal.get("items") or []) if isinstance(row, dict)]
+    named = any(
+        str(row.get("drug_name") or row.get("name") or "").replace("\u3000", " ").strip() == "住院"
+        for row in items
+    )
+    if not named:
+        proposal.pop("rx_hosp_notice", None)
+        return
+    from app.services.prescription_hospitalization import (
+        find_existing_hospitalizations,
+        overlap_message,
+    )
+    pet_id = getattr(session, "locked_pet_id", None)
+    visit_id = int(proposal.get("visit_id") or 0) or int(getattr(session, "visit_id", 0) or 0)
+    notice = overlap_message(find_existing_hospitalizations(db, pet_id, visit_id or None))
+    if notice:
+        proposal["rx_hosp_notice"] = notice + "确认后仍只保存处方草稿，不会新建住院单。"
+    else:
+        proposal.pop("rx_hosp_notice", None)
+
+
 def record_turn(db, session, text: str, reply: str, proposals: list[dict]) -> None:
     kept = settle_visible_drafts(db, session, text, proposals)
     _add_message(db, session, role="user", content=text)
     _add_message(db, session, role="assistant", content=reply)
     for proposal in kept:
         kind = proposal.get("kind") or ""
+        _attach_rx_hosp_notice(db, session, proposal)
         line = ready_chat_line(kind, proposal)
         proposal["summary"] = line
         proposal["display"] = "chat"
