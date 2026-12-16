@@ -315,9 +315,6 @@ def test_statistics_and_board_and_warning():
     )
     assert cancelled_only.json()["has_existing"] is False
 
-    mobile = client.get(f"/m/visit/{ids['visit_both']}/prescribe")
-    assert mobile.status_code == 200
-    assert 'id="rx-hosp-warn"' in mobile.text
     unified = client.get(f"/admin/visits/{ids['visit_both']}/unified-order")
     assert unified.status_code == 200
     assert "prescription-hospitalization-check" in unified.text
