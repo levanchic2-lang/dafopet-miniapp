@@ -17211,10 +17211,22 @@ async def admin_package_sales(
         ),
     }
 
+    customer_ids = sorted({row.customer_id for row in package_rows if row.customer_id})
+    customer_pets: dict[int, list] = {cid: [] for cid in customer_ids}
+    if customer_ids:
+        for pet in (
+            db.query(Pet)
+            .filter(Pet.customer_id.in_(customer_ids))
+            .order_by(Pet.id.asc())
+            .all()
+        ):
+            customer_pets.setdefault(int(pet.customer_id), []).append(pet)
+
     from app.services.package_offer import refund_previews
     return templates.TemplateResponse(request, "uk/package_sales.html", {
         "product": product,
         "package_rows": package_rows,
+        "customer_pets": customer_pets,
         "refund_previews": refund_previews(db, package_rows),
         "redemption_map": redemption_map,
         "metrics": metrics,
@@ -17922,6 +17934,80 @@ async def admin_customer_package_cancel(
         f"{redirect_to}{'&' if '?' in redirect_to else '?'}msg=已撤销套餐售卖，原记录已保留",
         status_code=303,
     )
+
+
+def _package_pet_back(target: str, *, msg: str = "", err: str = "") -> RedirectResponse:
+    sep = "&" if "?" in target else "?"
+    if err:
+        return RedirectResponse(f"{target}{sep}err={quote(err)}", status_code=303)
+    return RedirectResponse(f"{target}{sep}msg={quote(msg)}", status_code=303)
+
+
+@app.post("/admin/customer-packages/{cp_id}/pet")
+async def admin_customer_package_pet(
+    cp_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    csrf_token: str = Form(""),
+    pet_id: str = Form(""),
+    return_to: str = Form(""),
+):
+    """把使用中的套餐改绑到同一客户的另一只宠物，或改为不限宠物。
+
+    权限与退款、撤销相同：登录、CSRF、超管。不改核销流水。
+    """
+    if not request.session.get("admin"):
+        return RedirectResponse("/admin/login")
+    _require_csrf(request, csrf_token)
+    require_superadmin(request)
+    cp = db.get(CustomerPackage, cp_id)
+    if not cp:
+        raise HTTPException(404, "套餐不存在")
+    fallback = f"/admin/customers/{cp.customer_id}?tab=packages"
+    redirect_to = _safe_next(return_to, fallback)
+    _assert_store_access(request, cp.store)
+    if cp.status != "active":
+        return _package_pet_back(redirect_to, err="只有使用中的套餐可以修改适用宠物。")
+
+    raw_pet = (pet_id or "").strip()
+    new_pet_id: int | None = None
+    new_pet = None
+    if raw_pet and raw_pet != "0":
+        try:
+            new_pet_id = int(raw_pet)
+        except ValueError:
+            new_pet_id = -1
+        if new_pet_id is None or new_pet_id <= 0:
+            return _package_pet_back(redirect_to, err="只能改到这位客户名下的宠物，或改为不限宠物。")
+        new_pet = db.get(Pet, new_pet_id)
+        if not new_pet or int(new_pet.customer_id or 0) != int(cp.customer_id or 0):
+            return _package_pet_back(redirect_to, err="只能改到这位客户名下的宠物，或改为不限宠物。")
+
+    old_pet_id = int(cp.pet_id) if cp.pet_id else None
+    if old_pet_id == new_pet_id:
+        return _package_pet_back(redirect_to, msg="适用宠物没有变化。")
+
+    old_pet = db.get(Pet, old_pet_id) if old_pet_id else None
+    old_name = (old_pet.name or "未命名") if old_pet else "不限宠物"
+    new_name = (new_pet.name or "未命名") if new_pet else "不限宠物"
+    cp.pet_id = new_pet_id
+    operator = request.session.get("admin_username", "admin")
+    _audit(db, request, "package_pet_rebind", application_id=None, detail={
+        "customer_package_id": cp.id,
+        "customer_id": cp.customer_id,
+        "package_name": cp.name,
+        "operator": operator,
+        "old_pet_id": old_pet_id,
+        "old_pet_name": old_name,
+        "new_pet_id": new_pet_id,
+        "new_pet_name": new_name,
+    })
+    db.commit()
+    if new_pet_id:
+        msg = f"已把「{cp.name}」的适用宠物改为{new_name}。已经核销的记录没有改动。"
+    else:
+        msg = f"已把「{cp.name}」改为不限宠物。以后核销仍要勾选这一次用在哪只宠物。已经核销的记录没有改动。"
+    return _package_pet_back(redirect_to, msg=msg)
 
 
 # ---------------------------------------------------------------------------

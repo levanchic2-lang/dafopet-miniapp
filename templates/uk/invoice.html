@@ -645,7 +645,7 @@
             </option>
             {% endfor %}
           </select>
-          <label style="display:block;margin-top:8px;"><input type="checkbox" name="confirm_unassigned_pet" value="1"> 确认本次用于本账单这只宠物（仅购卡时未指定宠物的卡需要）</label>
+          <label style="display:block;margin-top:8px;"><input type="checkbox" name="confirm_unassigned_pet" value="1"> 确认本次用于本账单这只宠物（不限宠物的卡需要勾选，只对这一次有效）</label>
           <label style="display:block;margin-top:4px;"><input type="checkbox" name="confirm_unmapped" value="1"> 人工确认下列明细属于这张未绑定项目的卡。系统不判断对错。</label>
           {% if package_state.lines %}
           <div style="margin-top:10px; padding:8px 10px; border:0.5px solid var(--hair); background:var(--bg);">
