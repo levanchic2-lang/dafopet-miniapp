@@ -98,6 +98,13 @@ def run_apply_units() -> int:
     )
     if geo.returncode != 0:
         return geo.returncode
+    print("[0/4] 处方住院保存")
+    rx_hosp = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_prescription_hospitalization.py")],
+        cwd=ROOT,
+    )
+    if rx_hosp.returncode != 0:
+        return rx_hosp.returncode
     print("[0/4] 客户累计消费")
     spend = subprocess.run(
         [sys.executable, str(ROOT / "_test" / "test_customer_lifetime_spend.py")],

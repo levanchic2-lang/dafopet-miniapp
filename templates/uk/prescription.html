@@ -490,22 +490,27 @@
     {% if rxns.hosp %}
     <script>
     function confirmCopyRxHosp(event, form) {
-      if (form.dataset.rxHospOk === '1') { form.dataset.rxHospOk = ''; return true; }
-      event.preventDefault();
+      if (form.dataset.rxHospOk === '1') {
+        form.dataset.rxHospOk = '';
+        form.dataset.rxHospBusy = '';
+        return true;
+      }
+      if (event) event.preventDefault();
+      if (form.dataset.rxHospBusy === '1') return false;
+      form.dataset.rxHospBusy = '1';
       var pet = form.getAttribute('data-pet') || '0';
       var visit = form.getAttribute('data-visit') || '0';
       fetch('/api/prescription-hospitalization-check?pet_id=' + encodeURIComponent(pet) + '&visit_id=' + encodeURIComponent(visit))
         .then(function (r) { return r.json(); })
         .then(function (data) {
-          if (data && data.has_existing && !confirm((data.message || '这只动物已有住院单。') + '\n\n仍要复制为新单吗？')) return;
-          form.dataset.rxHospOk = '1';
-          if (form.requestSubmit) form.requestSubmit();
-          else form.submit();
+          if (data && data.has_existing && !confirm((data.message || '这只动物已有住院单。') + '\n\n仍要复制为新单吗？')) {
+            form.dataset.rxHospBusy = '';
+            return;
+          }
+          queueRxHospResubmit(form);
         })
         .catch(function () {
-          form.dataset.rxHospOk = '1';
-          if (form.requestSubmit) form.requestSubmit();
-          else form.submit();
+          queueRxHospResubmit(form);
         });
       return false;
     }
@@ -918,12 +923,14 @@ function confirmVoid(form) { return confirmVoidWithRefund(form, 0); }
     {% endif %}
   </aside>
 </div>
+{% endblock %}
 
 {% block scripts %}
 <script>
-{# 必须用 presc（真实上下文变量）；p 是 {% block body %} 里的 {% set %} 别名，
-   嵌套的 {% block scripts %} 看不到它 → 之前恒为 1，导致编辑多项处方时新增行 idx
-   与既有行碰撞、新行价格/单位写不进去。 #}
+{# scripts 必须放在 body 外面。嵌在 body 里时，_base.html 还会再输出一次 scripts，
+   整段脚本执行两遍，提交监听挂两次，共用的 dataset.rxHospOk 会把重新提交取消掉。
+   这里只能用 presc（模板上下文）。body 里的 {% set p = presc %} 在这个块里看不见，
+   用它会导致编辑多项处方时新增行号恒为 1，和已有行撞号。 #}
 var _drugRowCount = {{ presc.items|length if presc and presc.items else 1 }};
 var _drugTypeOptions = `<option value="" selected>— 未选 —</option>{% for k, zh in drug_type_options %}<option value="{{ k }}">{{ zh }}</option>{% endfor %}`;
 var _searchTimers = {};
@@ -1279,9 +1286,9 @@ document.addEventListener('DOMContentLoaded', function() {
 
 // ── 模板 / 复制 / 预览 ──
 const CSRF_TOKEN = {{ csrf_token | tojson }};
-const PRESC_PET_ID = {{ (p.pet_id if p else (pet.id if pet else 0)) or 0 }};
-const PRESC_CUST_ID = {{ (p.customer_id if p else (cust.id if cust else 0)) or 0 }};
-const PRESC_VISIT_ID = {{ (visit.id if visit else (p.visit_id if p else 0)) or 0 }};
+const PRESC_PET_ID = {{ (presc.pet_id if presc else (pet.id if pet else 0)) or 0 }};
+const PRESC_CUST_ID = {{ (presc.customer_id if presc else (cust.id if cust else 0)) or 0 }};
+const PRESC_VISIT_ID = {{ (visit.id if visit else (presc.visit_id if presc else 0)) or 0 }};
 const PRESC_ID = {{ (presc.id if presc else 0) or 0 }};
 
 function _showModal(id) { document.getElementById(id).classList.add('show'); }
@@ -1634,6 +1641,23 @@ function printFromPreview() { window.print(); }
 </div>
 
 <script>
+function queueRxHospResubmit(form) {
+  // Chrome 在 submit 监听的微任务检查点里仍把「正在提交」标为真，
+  // 这时调用 requestSubmit() 会被直接丢掉，页面看起来完全没反应。
+  // 拖到下一个宏任务，等本次提交过程结束再交回去。
+  setTimeout(function () {
+    if (typeof form.reportValidity === 'function' && !form.reportValidity()) {
+      form.dataset.rxHospBusy = '';
+      return;
+    }
+    form.dataset.rxHospOk = '1';
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else {
+      form.dataset.rxHospBusy = '';
+      form.submit();
+    }
+  }, 0);
+}
 (function(){
   var form = document.getElementById('presc-form');
   var box = document.getElementById('rx-hosp-warn');
@@ -1706,16 +1730,27 @@ function printFromPreview() { window.print(); }
     };
   });
   form.addEventListener('submit', function(e){
-    if (form.dataset.rxHospOk === '1'){ form.dataset.rxHospOk = ''; return; }
+    if (form.dataset.rxHospOk === '1') {
+      form.dataset.rxHospOk = '';
+      form.dataset.rxHospBusy = '';
+      e.stopImmediatePropagation();
+      return;
+    }
     if (!hasHospItem()) return;
     e.preventDefault();
+    e.stopImmediatePropagation();
+    if (form.dataset.rxHospBusy === '1') return;
+    form.dataset.rxHospBusy = '1';
     check().then(function(data){
       if (data && data.has_existing){
-        if (!confirm((data.message || '这只动物已有住院单。') + '\n\n仍要保存吗？')) return;
+        if (!confirm((data.message || '这只动物已有住院单。') + '\n\n仍要保存吗？')) {
+          form.dataset.rxHospBusy = '';
+          return;
+        }
       }
-      form.dataset.rxHospOk = '1';
-      if (form.requestSubmit) form.requestSubmit();
-      else form.submit();
+      queueRxHospResubmit(form);
+    }).catch(function(){
+      form.dataset.rxHospBusy = '';
     });
   });
   schedule();
@@ -1730,5 +1765,4 @@ function printFromPreview() { window.print(); }
     </div>
   </div>
 </div>
-{% endblock %}
 {% endblock %}
