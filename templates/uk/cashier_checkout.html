@@ -277,7 +277,7 @@
         {% endfor %}
       </select>
     </label>
-    <label style="display:block;"><input type="checkbox" name="confirm_unassigned_pet" value="1"> 确认未指定宠物的卡用于本账单宠物</label>
+    <label style="display:block;"><input type="checkbox" name="confirm_unassigned_pet" value="1"> 确认不限宠物的卡用于本账单这只宠物（只对这一次有效）</label>
     <label style="display:block;"><input type="checkbox" name="confirm_unmapped" value="1"> 人工确认未绑定项目的卡可以抵下面勾选的明细</label>
     {% for line in state.lines %}
       {% if line.open_units > 0 %}

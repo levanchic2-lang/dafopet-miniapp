@@ -361,6 +361,39 @@
   border: 0.5px solid var(--hair-2);
   max-height: 90vh; overflow-y: auto;
 }
+.pkg-pet-edit { margin-top: 8px; max-width: 240px; }
+.pkg-pet-edit summary {
+  cursor: pointer;
+  color: var(--ink);
+  font-size: 9pt;
+  letter-spacing: 0.5px;
+}
+.pkg-pet-edit form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.pkg-pet-edit select {
+  height: 30px;
+  max-width: 220px;
+  padding: 0 8px;
+  border: 0.5px solid var(--hair);
+  border-radius: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 9pt;
+}
+.pkg-pet-edit .hint {
+  margin-top: 4px;
+  color: var(--ink-3);
+  font-size: 8.5pt;
+  font-style: italic;
+  line-height: 1.5;
+}
+
 .uk-modal h3 {
   margin: 0 0 16px; font-family: var(--font-serif);
   font-weight: 400; font-size: 15pt; letter-spacing: 3px;
@@ -1150,7 +1183,7 @@
         <tbody>
           {% for cp in customer_packages %}
           <tr>
-            <td><b>{{ cp.name }}</b><div class="uk-mute" style="font-size:9pt;">{{ cp.pet.name if cp.pet else '购卡时未指定宠物' }} · {{ (cp.product.store if cp.product and cp.product.store else '') or (cp.store or '目录未限定门店') }}</div>
+            <td><b>{{ cp.name }}</b><div class="uk-mute" style="font-size:9pt;">{% if cp.pet %}{{ cp.pet.name or '未命名' }}{% elif cp.pet_id %}原宠物已不在档案{% else %}不限宠物{% endif %} · {{ (cp.product.store if cp.product and cp.product.store else '') or (cp.store or '目录未限定门店') }}</div>
             {% if cp.components %}
             <div class="uk-mute" style="font-size:9pt;">
               {% for part in cp.components %}{{ part.item_name }} 剩 {{ (part.quantity or 0) - (part.used_count or 0) }} / {{ part.quantity }}{% if part.role == 'gift' %}（赠品，不退）{% endif %}{% if not loop.last %}；{% endif %}{% endfor %}
@@ -1199,6 +1232,23 @@
               <div class="uk-mute" style="font-size:8.5pt;margin-top:4px;">撤销不退费。已核销请走退款。</div>
               {% elif request.session.get('admin_role') == 'superadmin' and cp.status == 'active' %}
               <div class="uk-mute" style="font-size:8.5pt;margin-top:4px;">已核销不能撤销。撤销不退费，请用退款。</div>
+              {% endif %}
+              {% if request.session.get('admin_role') == 'superadmin' and cp.status == 'active' %}
+              <details class="pkg-pet-edit">
+                <summary>修改适用宠物</summary>
+                <form method="post" action="/admin/customer-packages/{{ cp.id }}/pet" onsubmit="return confirm('确认修改这张卡以后适用的宠物？已经核销过的记录不会改。');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="return_to" value="/admin/customers/{{ cust.id }}?tab=packages">
+                  <select name="pet_id" aria-label="适用宠物">
+                    <option value="" {% if not cp.pet_id %}selected{% endif %}>不限宠物</option>
+                    {% for p in pets %}
+                    <option value="{{ p.id }}" {% if cp.pet_id == p.id %}selected{% endif %}>{{ p.name or '未命名' }}{% if p.species == 'dog' %} · 犬{% elif p.species == 'cat' %} · 猫{% endif %}{% if p.life_status == 'deceased' %} · 已离世{% endif %}</option>
+                    {% endfor %}
+                  </select>
+                  <button type="submit" class="uk-btn sm">保存</button>
+                </form>
+                <div class="hint">只改这张卡以后能用在哪只宠物。已经核销的记录保持原样。不限宠物时，收款仍要勾选确认这一次。</div>
+              </details>
               {% endif %}
             </td>
           </tr>

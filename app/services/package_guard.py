@@ -107,11 +107,19 @@ def remaining_uses(card: CustomerPackage) -> int:
     return max(0, int(card.total_uses or 0) - int(card.used_count or 0))
 
 
+# 空 pet_id 既可能是购卡时就没选，也可能是事后改成不限宠物。文案不要写死「购卡时」。
+UNASSIGNED_PET_LABEL = "不限宠物"
+
+
 def _pet_name(db: Session, pet_id: int | None) -> str:
     if not pet_id:
         return ""
     pet = db.get(Pet, pet_id)
     return (pet.name or "").strip() if pet else ""
+
+
+def _pet_label(db: Session, pet_id: int | None) -> str:
+    return _pet_name(db, pet_id) or UNASSIGNED_PET_LABEL
 
 
 def list_package_notices(db: Session, customer_id: int | None, pet_id: int | None, op_store: str) -> list[dict]:
@@ -133,7 +141,7 @@ def list_package_notices(db: Session, customer_id: int | None, pet_id: int | Non
             continue
         limit = card_store_limit(db, card)
         mapped = mapped_item_ids(db, card)
-        pet_label = _pet_name(db, card.pet_id) or "购卡时未指定宠物"
+        pet_label = _pet_label(db, card.pet_id)
         if limit:
             store_label = f"仅{limit}"
         else:
@@ -147,7 +155,7 @@ def list_package_notices(db: Session, customer_id: int | None, pet_id: int | Non
             usable = False
             reason = "这张卡指定了宠物。打开对应宠物后再核销。"
         elif not card.pet_id:
-            reason = "购卡时没有指定宠物。不代表每只宠物都能用，核销时要确认本次宠物。"
+            reason = "这张卡不限宠物。核销时要勾选确认本次宠物，确认只对这一次有效。"
         if not store_allowed(limit, op_store):
             usable = False
             reason = f"这张卡只限{limit}核销，当前门店不能扣次。"
@@ -321,7 +329,7 @@ def invoice_redeem_context(db: Session, invoice: Invoice, op_store: str) -> dict
             "total": int(card.total_uses or 0),
             "expires_at": card.expires_at or "不限期",
             "pet_id": card.pet_id,
-            "pet_label": _pet_name(db, card.pet_id) or "购卡时未指定宠物",
+            "pet_label": _pet_label(db, card.pet_id),
             "store_label": f"仅{limit}" if limit else "两店通用",
             "mapped_ids": sorted(mapped),
             "mapped": bool(mapped),
@@ -516,9 +524,9 @@ def redeem_package(
         raise PackageGuardError("这张套餐指定了别的宠物，不能在本账单核销。")
     if not card.pet_id:
         if not invoice.pet_id:
-            raise PackageGuardError("账单没有宠物。未指定宠物的旧卡不能在这里直接核销。")
+            raise PackageGuardError("账单没有宠物。不限宠物的卡不能在这里直接核销。")
         if not confirm_unassigned_pet:
-            raise PackageGuardError("这张卡购卡时没有指定宠物。请确认本次就是这只宠物后再核销。系统不会把它改成所有宠物通用。")
+            raise PackageGuardError("这张卡不限宠物。请勾选确认本次就是这只宠物后再核销。这一次的确认不会改卡上的适用宠物。")
     mapped = mapped_item_ids(db, card)
     if not mapped and not confirm_unmapped:
         raise PackageGuardError("这张卡还没配置可抵项目。系统不能凭名字判断。若人工确认这些明细属于该卡，请勾选确认后再核销。")
@@ -600,7 +608,7 @@ def redeem_package(
         covered_json=json.dumps(parts, ensure_ascii=False),
         idempotency_key=(idempotency_key or "")[:80],
         pet_confirmed=bool(confirm_unassigned_pet and not card.pet_id),
-        confirm_note="当次确认未指定宠物的卡用于本账单宠物" if confirm_unassigned_pet and not card.pet_id else (
+        confirm_note="当次确认不限宠物的卡用于本账单宠物" if confirm_unassigned_pet and not card.pet_id else (
             "人工确认未配置项目的明细" if confirm_unmapped and not mapped else ""
         ),
     ))
