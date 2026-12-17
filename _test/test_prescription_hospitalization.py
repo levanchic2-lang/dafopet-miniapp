@@ -213,6 +213,22 @@ def seed(db):
     }
 
 
+def assert_script_once(html: str, pet_id: int):
+    """处方页脚本以前嵌在 body 里，基础模板会再输出一次，监听和弹层都变成两份。"""
+    assert html.count("function addDrugRow") == 1
+    assert html.count("var _drugRowCount") == 1
+    assert html.count("function queueRxHospResubmit") == 1
+    assert html.count('id="presc-form"') == 1
+    assert html.count('id="preview-modal"') == 1
+    assert html.count('id="tpl-picker-modal"') == 1
+    assert html.count('id="other-presc-modal"') == 1
+    assert html.count('id="save-tpl-modal"') == 1
+    main_end = html.find("</main>")
+    script_at = html.find("function addDrugRow")
+    assert main_end > 0 and script_at > main_end
+    assert html.count(f"const PRESC_PET_ID = {pet_id};") == 1
+
+
 def operations_on(payload, day=DAY):
     for bucket in payload["buckets"]:
         if bucket["period_start"] == day:
@@ -318,9 +334,13 @@ def test_statistics_and_board_and_warning():
     unified = client.get(f"/admin/visits/{ids['visit_both']}/unified-order")
     assert unified.status_code == 200
     assert "prescription-hospitalization-check" in unified.text
+    assert unified.text.count("仍要继续开单吗") == 1
+    assert unified.text.count("function queueRxHospResubmit") == 1
+    assert unified.text.count('id="uoForm"') == 1
     page = client.get(f"/admin/prescriptions/create?visit_id={ids['visit_both']}&pet_id={ids['dog_id']}")
     assert page.status_code == 200
     assert 'id="rx-hosp-warn"' in page.text
+    assert_script_once(page.text, pet_id=ids["dog_id"])
     before = None
     with SessionLocal() as db:
         before = db.query(Hospitalization).count()
@@ -355,4 +375,459 @@ def test_statistics_and_board_and_warning():
     locked_page = client.get(f"/admin/prescriptions/{locked_id}")
     assert locked_page.status_code == 200
     assert 'data-rx-hosp="1"' in locked_page.text
-    assert "confirmCopyRxHosp" in locked_page.text
+    assert locked_page.text.count("function confirmCopyRxHosp") == 1
+    assert locked_page.text.count("function queueRxHospResubmit") == 1
+    assert_script_once(locked_page.text, pet_id=ids["dog_id"])
+
+
+def _chrome_executable() -> str:
+    for path in (
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ):
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def test_browser_desktop_hosp_submit():
+    """电脑端真实浏览器：选「住院」后保存必须发出 POST。"""
+    chrome = _chrome_executable()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        sync_playwright = None
+    if not chrome or sync_playwright is None:
+        reason = "未安装 Chrome 或 playwright，跳过浏览器端到端"
+        print("SKIP", reason)
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            import pytest
+            pytest.skip(reason)
+        return
+
+    import socket
+    import subprocess
+    import time
+    import urllib.request
+    from urllib.parse import unquote_plus
+
+    from app.database import engine
+
+    init_db()
+    with SessionLocal() as db:
+        item = InventoryItem(
+            name="住院", category="nursing", order_type="prescription",
+            is_service=True, is_active=True, unit="天", sell_price=80, store="横岗店",
+        )
+        db.add(item)
+        db.flush()
+        owner = Customer(name="提交主人", phone="13900004017")
+        db.add(owner)
+        db.flush()
+        cat = Pet(customer_id=owner.id, name="提交猫", species="cat", store="横岗店")
+        dog = Pet(customer_id=owner.id, name="提交犬", species="dog", store="横岗店")
+        db.add_all([cat, dog])
+        db.flush()
+        v_create = add_visit(db, owner, cat, "横岗店")
+        v_double = add_visit(db, owner, cat, "横岗店")
+        v_edit = add_visit(db, owner, cat, "横岗店")
+        v_copy = add_visit(db, owner, cat, "横岗店")
+        v_uo = add_visit(db, owner, cat, "横岗店")
+        v_warn = add_visit(db, owner, dog, "横岗店")
+        v_warn_edit = add_visit(db, owner, dog, "横岗店")
+        v_warn_copy = add_visit(db, owner, dog, "横岗店")
+        v_warn_uo = add_visit(db, owner, dog, "横岗店")
+        v_anchor = add_visit(db, owner, dog, "横岗店")
+        edit_rx = add_rx(db, v_edit, owner, cat, [("护理观察", 1, 10, None)])
+        copy_rx = add_rx(db, v_copy, owner, cat, [("住院", 1, 80, item)], status="dispensed")
+        warn_edit = add_rx(db, v_warn_edit, owner, dog, [("护理观察", 1, 10, None)])
+        warn_copy = add_rx(db, v_warn_copy, owner, dog, [("住院", 1, 80, item)], status="dispensed")
+        add_hosp(db, v_anchor, owner, dog, "admitted", "横岗店")
+        db.commit()
+        ids = {
+            "item": item.id,
+            "cat": cat.id,
+            "dog": dog.id,
+            "v_create": v_create.id,
+            "v_double": v_double.id,
+            "v_edit": v_edit.id,
+            "v_copy": v_copy.id,
+            "v_uo": v_uo.id,
+            "v_warn": v_warn.id,
+            "v_warn_edit": v_warn_edit.id,
+            "v_warn_copy": v_warn_copy.id,
+            "v_warn_uo": v_warn_uo.id,
+            "edit_rx": edit_rx.id,
+            "copy_rx": copy_rx.id,
+            "warn_edit": warn_edit.id,
+            "warn_copy": warn_copy.id,
+            "hosp": db.query(Hospitalization).filter(Hospitalization.pet_id == dog.id).count(),
+        }
+    engine.dispose()
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    log_path = Path(TEMP_DIR.name) / "browser-server.log"
+    log = open(log_path, "w", encoding="utf-8")
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=str(ROOT),
+        env=os.environ.copy(),
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+    base = f"http://127.0.0.1:{port}"
+
+    def lines_of(visit_id):
+        last = None
+        for _ in range(15):
+            try:
+                with SessionLocal() as db:
+                    rows = (
+                        db.query(Prescription)
+                        .filter(Prescription.visit_id == visit_id)
+                        .order_by(Prescription.id)
+                        .all()
+                    )
+                    return [
+                        (row.id, row.status, [(it.drug_name, it.quantity_num) for it in row.items])
+                        for row in rows
+                    ]
+            except Exception as exc:
+                last = exc
+                time.sleep(0.2)
+        raise last
+
+    def hosp_n():
+        with SessionLocal() as db:
+            return db.query(Hospitalization).filter(Hospitalization.pet_id == ids["dog"]).count()
+
+    try:
+        started = False
+        for _ in range(80):
+            try:
+                urllib.request.urlopen(base + "/admin/login", timeout=1)
+                started = True
+                break
+            except Exception:
+                time.sleep(0.25)
+        if not started:
+            raise AssertionError(log_path.read_text(encoding="utf-8", errors="replace")[-2000:])
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome,
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            page = browser.new_context(viewport={"width": 1440, "height": 1000}).new_page()
+            page.set_default_timeout(15000)
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+
+            def ready():
+                page.wait_for_function(
+                    "() => getComputedStyle(document.documentElement).visibility !== 'hidden'",
+                    timeout=10000,
+                )
+
+            def open_page(url):
+                page.goto(base + url)
+                ready()
+
+            def decoded(req):
+                return unquote_plus(req.post_data or "")
+
+            def submit_form(button, url_part, mode="none"):
+                seen = []
+                posts = []
+
+                def on_dialog(dialog):
+                    seen.append(dialog.message)
+                    if mode == "accept":
+                        assert "已有住院单" in dialog.message, dialog.message
+                        dialog.accept()
+                    elif mode == "dismiss":
+                        assert "已有住院单" in dialog.message, dialog.message
+                        dialog.dismiss()
+                    else:
+                        dialog.dismiss()
+                        raise AssertionError("不应出现确认框：" + dialog.message)
+
+                def on_request(req):
+                    if req.method == "POST" and url_part in req.url:
+                        posts.append(req)
+
+                page.on("dialog", on_dialog)
+                page.on("request", on_request)
+                try:
+                    if mode == "dismiss":
+                        button.click()
+                        for _ in range(50):
+                            if seen:
+                                break
+                            page.wait_for_timeout(100)
+                        assert seen, "应弹出已有住院单确认框"
+                        page.wait_for_timeout(500)
+                        assert posts == [], [r.url for r in posts]
+                        return None
+                    with page.expect_request(
+                        lambda req: req.method == "POST" and url_part in req.url,
+                        timeout=15000,
+                    ):
+                        button.click()
+                    page.wait_for_load_state("domcontentloaded")
+                    page.wait_for_timeout(300)
+                    assert len(posts) == 1, [r.url for r in posts]
+                    if mode == "accept":
+                        assert seen and "已有住院单" in seen[0]
+                    else:
+                        assert not seen
+                    body = decoded(posts[0])
+                    assert "csrf_token=" in (posts[0].post_data or "")
+                    return body
+                finally:
+                    page.remove_listener("dialog", on_dialog)
+                    page.remove_listener("request", on_request)
+
+            def choose_stay():
+                with page.expect_response(
+                    lambda r: "prescription-hospitalization-check" in r.url and r.ok,
+                    timeout=8000,
+                ):
+                    page.fill('input[name="drug_name_0"]', "住院")
+                page.wait_for_selector("#dropdown_0 .inv-dropdown-item")
+                picked = page.evaluate(
+                    """() => {
+                      const items = [...document.querySelectorAll('#dropdown_0 .inv-dropdown-item')];
+                      const hit = items.find(el => {
+                        const line = (el.innerText || '').split('\\n')[0].replace(/\\s*\\[.*$/, '').trim();
+                        return line === '住院';
+                      });
+                      if (!hit) return items.map(el => el.innerText).join(' || ');
+                      hit.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+                      return '';
+                    }"""
+                )
+                assert picked == "", picked
+                assert page.input_value("#item_id_0")
+                page.wait_for_timeout(400)
+
+            def type_stay():
+                with page.expect_response(
+                    lambda r: "prescription-hospitalization-check" in r.url and r.ok,
+                    timeout=8000,
+                ):
+                    page.fill('input[name="drug_name_0"]', "住院")
+
+            page.goto(base + "/admin/login")
+            page.fill('input[name="username"]', "admin")
+            page.fill('input[name="password"]', "rx-hosp-admin")
+            page.click('button[type="submit"]')
+            page.wait_for_url("**/admin/**")
+
+            open_page(f"/admin/prescriptions/create?visit_id={ids['v_create']}&pet_id={ids['cat']}")
+            html = page.content()
+            assert html.count("function addDrugRow") == 1
+            assert html.count("function queueRxHospResubmit") == 1
+            assert page.locator("#preview-modal").count() == 1
+            assert page.locator("#presc-form").count() == 1
+            assert page.locator("#tpl-picker-modal").count() == 1
+            choose_stay()
+            assert "show" not in (page.locator("#rx-hosp-warn").get_attribute("class") or "")
+            save = page.locator("#presc-form button.submit-main")
+            blocked = []
+
+            def remember_blocked(req):
+                if req.method == "POST":
+                    blocked.append(req.url)
+
+            page.on("request", remember_blocked)
+            save.click()
+            page.wait_for_timeout(500)
+            page.remove_listener("request", remember_blocked)
+            assert not any("/admin/prescriptions/create" in url for url in blocked)
+            assert "/admin/prescriptions/create" in page.url
+            page.fill('input[name="vet_name"]', "演示医生")
+            page.fill('input[name="unit_price_0"]', "80")
+            page.fill('input[name="quantity_num_0"]', "2")
+            page.wait_for_function("() => document.getElementById('grand-total').textContent.indexOf('160.00') >= 0")
+            page.locator("button", has_text="添加一行").click()
+            assert page.locator("#drug-tbody tr").count() == 2
+            page.locator("#drug-tbody tr").nth(1).locator(".del-btn").click()
+            assert page.locator("#drug-tbody tr").count() == 1
+            page.locator("button", has_text="预览").click()
+            page.wait_for_selector("#preview-modal.show")
+            assert "住院" in page.locator("#preview-body").inner_text()
+            page.locator("#preview-modal .uk-btn").click()
+            body = submit_form(save, "/admin/prescriptions/create")
+            assert "住院" in body
+            assert "vet_name=演示医生" in body
+            assert f"/admin/visits/{ids['v_create']}" in page.url
+            assert "处方单已开具" in unquote_plus(page.url)
+            saved = lines_of(ids["v_create"])
+            assert len(saved) == 1
+            assert saved[0][2] == [("住院", 2)]
+            assert hosp_n() == ids["hosp"]
+
+            open_page(f"/admin/prescriptions/create?visit_id={ids['v_double']}&pet_id={ids['cat']}")
+            choose_stay()
+            page.fill('input[name="vet_name"]', "演示医生")
+            page.fill('input[name="quantity_num_0"]', "1")
+            doubled = []
+
+            def remember_double(req):
+                if req.method == "POST" and "/admin/prescriptions/create" in req.url:
+                    doubled.append(req.url)
+
+            page.on("request", remember_double)
+            page.evaluate(
+                """() => {
+                  const form = document.getElementById('presc-form');
+                  form.requestSubmit();
+                  form.requestSubmit();
+                }"""
+            )
+            page.wait_for_url(f"**/admin/visits/{ids['v_double']}**")
+            page.wait_for_timeout(400)
+            page.remove_listener("request", remember_double)
+            assert len(doubled) == 1
+            assert len(lines_of(ids["v_double"])) == 1
+
+            open_page(f"/admin/prescriptions/create?visit_id={ids['v_warn']}&pet_id={ids['dog']}")
+            choose_stay()
+            page.wait_for_selector("#rx-hosp-warn.show")
+            assert "已有住院单" in page.locator("#rx-hosp-warn").inner_text()
+            page.fill('input[name="vet_name"]', "演示医生")
+            before_warn = lines_of(ids["v_warn"])
+            submit_form(page.locator("#presc-form button.submit-main"), "/admin/prescriptions/create", "dismiss")
+            assert "/admin/prescriptions/create" in page.url
+            assert lines_of(ids["v_warn"]) == before_warn
+            assert page.locator("#presc-form button.submit-main").is_enabled()
+            page.fill('input[name="drug_name_0"]', "护理观察")
+            body = submit_form(page.locator("#presc-form button.submit-main"), "/admin/prescriptions/create")
+            assert "护理观察" in body
+            assert lines_of(ids["v_warn"])[0][2][0][0] == "护理观察"
+
+            open_page(f"/admin/prescriptions/create?visit_id={ids['v_warn']}&pet_id={ids['dog']}")
+            choose_stay()
+            page.wait_for_selector("#rx-hosp-warn.show")
+            page.fill('input[name="vet_name"]', "演示医生")
+            page.fill('input[name="quantity_num_0"]', "3")
+            body = submit_form(page.locator("#presc-form button.submit-main"), "/admin/prescriptions/create", "accept")
+            assert "住院" in body
+            assert "quantity_num_0=3" in body
+            names = [item[0] for row in lines_of(ids["v_warn"]) for item in row[2]]
+            assert names.count("住院") == 1
+            assert hosp_n() == ids["hosp"]
+
+            open_page(f"/admin/prescriptions/{ids['edit_rx']}")
+            body = submit_form(page.locator("#presc-form button.submit-main"), f"/admin/prescriptions/{ids['edit_rx']}/edit")
+            assert "护理观察" in body
+            assert lines_of(ids["v_edit"])[0][2][0][0] == "护理观察"
+            open_page(f"/admin/prescriptions/{ids['edit_rx']}")
+            type_stay()
+            assert "show" not in (page.locator("#rx-hosp-warn").get_attribute("class") or "")
+            body = submit_form(page.locator("#presc-form button.submit-main"), f"/admin/prescriptions/{ids['edit_rx']}/edit")
+            assert "住院" in body
+            assert lines_of(ids["v_edit"])[0][2][0][0] == "住院"
+            assert "已保存" in unquote_plus(page.url)
+
+            open_page(f"/admin/prescriptions/{ids['warn_edit']}")
+            type_stay()
+            page.wait_for_selector("#rx-hosp-warn.show")
+            submit_form(
+                page.locator("#presc-form button.submit-main"),
+                f"/admin/prescriptions/{ids['warn_edit']}/edit",
+                "dismiss",
+            )
+            assert lines_of(ids["v_warn_edit"])[0][2][0][0] == "护理观察"
+            body = submit_form(
+                page.locator("#presc-form button.submit-main"),
+                f"/admin/prescriptions/{ids['warn_edit']}/edit",
+                "accept",
+            )
+            assert "住院" in body
+            assert lines_of(ids["v_warn_edit"])[0][2][0][0] == "住院"
+
+            open_page(f"/admin/prescriptions/{ids['copy_rx']}")
+            assert page.locator("#presc-form button.submit-main").count() == 0 or not page.locator("#presc-form button.submit-main").is_visible()
+            before_copy = len(lines_of(ids["v_copy"]))
+            body = submit_form(page.locator('form[action*="copy-as-new"] button'), "/copy-as-new")
+            assert "csrf_token=" in body
+            assert "已复制为新单" in unquote_plus(page.url)
+            copied = lines_of(ids["v_copy"])
+            assert len(copied) == before_copy + 1
+            assert copied[-1][2][0][0] == "住院"
+
+            open_page(f"/admin/prescriptions/{ids['warn_copy']}")
+            before_warn_copy = len(lines_of(ids["v_warn_copy"]))
+            submit_form(page.locator('form[action*="copy-as-new"] button'), "/copy-as-new", "dismiss")
+            assert len(lines_of(ids["v_warn_copy"])) == before_warn_copy
+            assert f"/admin/prescriptions/{ids['warn_copy']}" in page.url
+            body = submit_form(page.locator('form[action*="copy-as-new"] button'), "/copy-as-new", "accept")
+            assert "csrf_token=" in body
+            assert len(lines_of(ids["v_warn_copy"])) == before_warn_copy + 1
+
+            def add_unified_stay():
+                page.fill("#itemSearch", "住院")
+                page.wait_for_selector(".uo-result")
+                message = page.evaluate(
+                    """() => {
+                      const rows = [...document.querySelectorAll('.uo-result')];
+                      const hit = rows.find(el => (el.innerText || '').split('\\n')[0].trim() === '住院' && !el.classList.contains('blocked'));
+                      if (!hit) return rows.map(el => el.innerText.replace(/\\s+/g, ' ')).join(' || ');
+                      hit.click();
+                      return '';
+                    }"""
+                )
+                assert message == "", message
+                page.wait_for_function("() => !document.getElementById('submitBtn').disabled")
+
+            open_page(f"/admin/visits/{ids['v_uo']}/unified-order")
+            assert page.content().count("仍要继续开单吗") == 1
+            assert page.content().count("function queueRxHospResubmit") == 1
+            if not page.input_value('input[name="vet_name"]'):
+                page.fill('input[name="vet_name"]', "演示医生")
+            add_unified_stay()
+            body = submit_form(page.locator("#submitBtn"), "/unified-order")
+            assert "item_id" in body
+            assert "csrf_token=" in body
+            assert "/admin/unified-orders/" in page.url
+            assert lines_of(ids["v_uo"])[-1][2][0][0] == "住院"
+
+            open_page(f"/admin/visits/{ids['v_warn_uo']}/unified-order")
+            if not page.input_value('input[name="vet_name"]'):
+                page.fill('input[name="vet_name"]', "演示医生")
+            add_unified_stay()
+            before_uo = len(lines_of(ids["v_warn_uo"]))
+            submit_form(page.locator("#submitBtn"), "/unified-order", "dismiss")
+            assert f"/admin/visits/{ids['v_warn_uo']}/unified-order" in page.url
+            assert len(lines_of(ids["v_warn_uo"])) == before_uo
+            assert page.locator("#submitBtn").is_enabled()
+            body = submit_form(page.locator("#submitBtn"), "/unified-order", "accept")
+            assert "item_id" in body
+            assert "/admin/unified-orders/" in page.url
+            assert len(lines_of(ids["v_warn_uo"])) == before_uo + 1
+            assert hosp_n() == ids["hosp"]
+            assert not errors, errors
+            browser.close()
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+        log.close()
+
+
+if __name__ == "__main__":
+    test_name_is_exact()
+    test_statistics_and_board_and_warning()
+    test_browser_desktop_hosp_submit()
+    print("prescription hospitalization tests ok")
