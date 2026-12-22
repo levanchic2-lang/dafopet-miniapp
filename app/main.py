@@ -36,7 +36,7 @@ from passlib.context import CryptContext
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 import httpx
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.staticfiles import StaticFiles
@@ -3249,9 +3249,14 @@ async def page_admin(request: Request, db: Session = Depends(get_db)):
             base_q = base_q.filter(Application.created_at < (dt + timedelta(days=1)))
         except Exception:
             pass
+    focus_app_id = None
     if qtext:
         if qtext.isdigit():
-            base_q = base_q.filter(or_(Application.id == int(qtext), Application.phone.contains(qtext)))
+            if len(qtext) <= 9:
+                focus_app_id = int(qtext)
+                base_q = base_q.filter(or_(Application.id == focus_app_id, Application.phone.contains(qtext)))
+            else:
+                base_q = base_q.filter(Application.phone.contains(qtext))
         else:
             base_q = base_q.filter(
                 or_(
@@ -3319,9 +3324,13 @@ async def page_admin(request: Request, db: Session = Depends(get_db)):
 
     total = base_q.count()
 
+    # 纯数字搜索同时匹配手机号片段；按 id 精确命中的那条排最前，日历跳转 /admin?q={id} 不会掉到后页
+    order_cols = [Application.created_at.desc()]
+    if focus_app_id is not None:
+        order_cols.insert(0, case((Application.id == focus_app_id, 0), else_=1))
     rows = (
         base_q.options(selectinload(Application.media), selectinload(Application.revisions))
-        .order_by(Application.created_at.desc())
+        .order_by(*order_cols)
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
@@ -38924,6 +38933,152 @@ async def api_calendar_events(
     } for b in blocks]
 
     return {"appointments": appt_list, "blocks": block_list}
+
+
+_TNR_PHOTO_APP_STATUS_ZH = {
+    "draft": "草稿", "pending_ai": "系统处理中", "pending_manual": "待人工审核",
+    "pre_approved": "预通过", "approved": "已通过", "scheduled": "已预约",
+    "arrived_verified": "到院已核对", "surgery_completed": "手术完成",
+    "rejected": "已拒绝", "cancelled": "已取消", "no_show": "爽约",
+    "quarantined": "隔离区", "quarantine_restart_pending": "隔离区·待审核",
+}
+_TNR_PHOTO_APPT_STATUS_ZH = {
+    "pending": "待确认", "confirmed": "已确认", "arrived": "已到店",
+    "completed": "已完成", "cancelled": "已取消", "no_show": "未到店",
+}
+# 流程已结束的申请：不提醒，也不进折叠区
+_TNR_PHOTO_APP_DONE = {
+    ApplicationStatus.surgery_completed.value,
+    ApplicationStatus.cancelled.value,
+    ApplicationStatus.no_show.value,
+}
+# 隔离 / 已拒绝：只进「其他历史待核对」，不计红点
+_TNR_PHOTO_APP_OTHER = {
+    ApplicationStatus.quarantined.value,
+    ApplicationStatus.quarantine_restart_pending.value,
+    ApplicationStatus.rejected.value,
+}
+
+
+def _tnr_missing_after_photos(db: Session, store: str = "", days: int = 0, today=None) -> dict:
+    """TNR 预约已到/已过日期，但申请没有有效术后资料。
+
+    主清单按申请去重，保留最近一条有效预约；隔离/拒绝/未关联申请的放 others，不计数。
+    store 为门店短名或全名，空 = 全部；days > 0 时只看最近 days 天内的预约。
+    """
+    today = today or datetime.now().date()
+    today_s = today.isoformat()
+    q = db.query(Appointment).filter(
+        Appointment.category == AppointmentCategory.tnr.value,
+        Appointment.appointment_date <= today_s,
+        Appointment.appointment_date != "",
+        Appointment.status.notin_([
+            AppointmentStatus.cancelled.value, AppointmentStatus.no_show.value,
+        ]),
+    )
+    if days > 0:
+        q = q.filter(Appointment.appointment_date >= (today - timedelta(days=days)).isoformat())
+    if store:
+        short = _STORE_FULL_TO_SHORT.get(store, store)
+        full = _STORE_SHORT_TO_FULL.get(short, store)
+        q = q.filter(or_(Appointment.store == short, Appointment.store == full))
+    appts = q.all()
+
+    app_ids = {a.related_application_id for a in appts if a.related_application_id}
+    apps: dict = {}
+    has_after: set = set()
+    if app_ids:
+        apps = {r.id: r for r in db.query(Application).filter(Application.id.in_(app_ids)).all()}
+        has_after = {
+            r[0] for r in db.query(MediaFile.application_id).filter(
+                MediaFile.application_id.in_(app_ids),
+                MediaFile.kind == MediaKind.surgery_after.value,
+                or_(MediaFile.is_current.is_(True), MediaFile.is_current.is_(None)),
+                or_(MediaFile.restart_pending.is_(False), MediaFile.restart_pending.is_(None)),
+            ).distinct().all()
+        }
+
+    def _row(a: Appointment, app_row, d) -> dict:
+        overdue = (today - d).days
+        app_status = app_row.status if app_row else ""
+        if app_row is None:
+            reason = "未关联申请"
+        elif app_status in _TNR_PHOTO_APP_OTHER:
+            reason = _TNR_PHOTO_APP_STATUS_ZH.get(app_status, app_status)
+        else:
+            reason = ""
+        return {
+            "app_id": app_row.id if app_row else None,
+            "appt_id": a.id,
+            "date": a.appointment_date,
+            "time": a.appointment_time or "",
+            "store": a.store or "",
+            "store_short": _STORE_FULL_TO_SHORT.get(a.store or "", a.store or ""),
+            "app_status": app_status,
+            "app_status_zh": _TNR_PHOTO_APP_STATUS_ZH.get(app_status, app_status),
+            "appt_status": a.status or "",
+            "appt_status_zh": _TNR_PHOTO_APPT_STATUS_ZH.get(a.status or "", a.status or ""),
+            "days_overdue": overdue,
+            "is_today": overdue == 0,
+            "customer_name": a.customer_name or (app_row.applicant_name if app_row else ""),
+            "phone": a.phone or (app_row.phone if app_row else ""),
+            "pet_name": a.pet_name or (app_row.cat_nickname if app_row else ""),
+            "pet_gender": a.pet_gender or (app_row.cat_gender if app_row else ""),
+            "reason": reason,
+            "url": f"/admin?q={app_row.id}#app-{app_row.id}" if app_row else "",
+        }
+
+    main_best: dict = {}
+    other_best: dict = {}
+    for a in appts:
+        try:
+            d = datetime.strptime((a.appointment_date or "")[:10], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if d > today:
+            continue
+        app_row = apps.get(a.related_application_id) if a.related_application_id else None
+        if app_row is not None:
+            if app_row.id in has_after or app_row.status in _TNR_PHOTO_APP_DONE:
+                continue
+            bucket = other_best if app_row.status in _TNR_PHOTO_APP_OTHER else main_best
+            key = ("app", app_row.id)
+        else:
+            bucket = other_best
+            key = ("appt", a.id)
+        sort_key = (d, a.appointment_time or "", a.id)
+        prev = bucket.get(key)
+        if prev is None or sort_key > prev[0]:
+            bucket[key] = (sort_key, a, app_row, d)
+
+    def _sorted(bucket: dict) -> list:
+        return [_row(a, app_row, d) for _k, a, app_row, d in sorted(bucket.values(), key=lambda v: v[0])]
+
+    items = _sorted(main_best)
+    others = _sorted(other_best)
+    return {
+        "today": today_s,
+        "count": len(items),
+        "items": items,
+        "others_count": len(others),
+        "others": others,
+    }
+
+
+@app.get("/api/calendar/tnr-missing-photos")
+async def api_calendar_tnr_missing_photos(
+    request: Request,
+    store: str = Query(""),
+    range_: str = Query("all", alias="range"),
+    db: Session = Depends(get_db),
+):
+    """日历「TNR 待传照」抽屉：已到预约日但缺术后资料的 TNR 申请（只读）。"""
+    require_admin(request)
+    admin_store = _get_admin_store(request)
+    if admin_store:
+        store = admin_store
+    days = 30 if range_ == "30d" else 0
+    return _tnr_missing_after_photos(db, store=store.strip(), days=days)
 
 
 @app.post("/api/calendar/blocks/create")

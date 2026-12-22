@@ -20,6 +20,7 @@
  <option value="东环店">东环店</option>
  <option value="横岗店">横岗店</option>
  </select>
+ <button type="button" class="tnr-photo-btn is-empty" id="tnr-photo-btn" title="TNR 预约日已到但还没上传术后资料的申请">TNR 待传照<span class="tnr-photo-badge" id="tnr-photo-badge" style="display:none;">0</span></button>
  </div>
  </div>
 
@@ -155,6 +156,26 @@
 
 <!-- ── Toast ── -->
 <div class="cal-toast" id="cal-toast"></div>
+
+<!-- ── TNR 待传照抽屉 ── -->
+<div class="tnr-drawer-mask" id="tnr-drawer-mask"></div>
+<aside class="tnr-drawer" id="tnr-drawer" aria-hidden="true">
+ <div class="tnr-drawer-head">
+  <div class="tnr-drawer-title">TNR 待传照 <span class="tnr-drawer-count" id="tnr-drawer-count"></span></div>
+  <button type="button" class="tnr-drawer-close" id="tnr-drawer-close" title="关闭（Esc）">&times;</button>
+ </div>
+ <div class="tnr-drawer-sub" id="tnr-drawer-sub">预约日已到、尚未上传术后资料的申请</div>
+ <div class="tnr-drawer-tools">
+  <div class="tnr-range-sw" id="tnr-range-sw">
+   <button type="button" data-range="all" class="active">全部</button>
+   <button type="button" data-range="30d">近 30 天</button>
+  </div>
+  <button type="button" class="tnr-refresh-btn" id="tnr-refresh-btn">刷新</button>
+ </div>
+ <div class="tnr-drawer-body" id="tnr-drawer-body">
+  <div class="tnr-empty">加载中…</div>
+ </div>
+</aside>
 
 <script>
 // ═══════════════════════════════════════════════════════
@@ -478,7 +499,7 @@ function renderTimeGrid(days) {
  const left = e._col * (94 / e._numCols);
  const label = (e.service_name || e.customer_name || '预约');
  const evH = Math.min(height, TOTAL_H-top);
- gridHtml += `<div class="cal-event" style="
+ gridHtml += `<div class="cal-event" data-appt-id="${e.id}" style="
  top:${top}px; height:${evH}px;
  left:${left+0.5}%; width:${w-1}%;
  background:${c.bg}; color:${c.tx}; border-left-color:${c.bd};"
@@ -617,7 +638,7 @@ function openApptPopup(ev, id) {
  let badges = `<span class="popup-badge" style="background:${c.bg};color:${c.tx};border-color:${c.bd};">${catZh}</span>`;
  badges += `<span class="popup-badge" style="background:${stBg};color:${stColor};border-color:${stColor}aa;">${stZh}</span>`;
  if (appt.is_unfiled) badges += `<a href="/admin/appointments/${appt.id}/register?redirect_after=calendar" class="popup-badge" style="background:#fef3c7;color:#92400e;border-color:#92400e99;text-decoration:none;">未建档 →</a>`;
- if (appt.related_app_id) badges += `<a href="/admin#app-${appt.related_app_id}" class="popup-badge" style="background:#f0fdf4;color:#166534;border-color:#86efac;text-decoration:none;" title="跳转 TNR 申请详情">申请 #${appt.related_app_id} →</a>`;
+ if (appt.related_app_id) badges += `<a href="/admin?q=${appt.related_app_id}#app-${appt.related_app_id}" class="popup-badge" style="background:#f0fdf4;color:#166534;border-color:#86efac;text-decoration:none;" title="跳转 TNR 申请详情">申请 #${appt.related_app_id} →</a>`;
  badgesEl.innerHTML = badges;
 
  // 详情行
@@ -1006,7 +1027,7 @@ document.querySelectorAll('.view-sw button').forEach(b=>{
  b.addEventListener('click', ()=>setView(b.dataset.view));
 });
 document.getElementById('store-filter').addEventListener('change', e=>{
- store=e.target.value; fetchEvents();
+ store=e.target.value; fetchEvents(); loadTnrPhotos();
 });
 document.getElementById('new-event-btn').addEventListener('click', ()=>openCreateModal('',''));
 
@@ -1029,6 +1050,164 @@ if (ADMIN_STORE) {
 // 每分钟刷新指示线
 setInterval(updateNowLine, 60000);
 
+// ═══════════════════════════════════════════════════════
+// TNR 待传照：预约日已到、申请缺术后资料
+// ═══════════════════════════════════════════════════════
+let tnrPhotoRange = 'all';
+let tnrPhotoReq = 0;
+let tnrOthersOpen = false;
+
+function tnrEsc(s) {
+ return String(s == null ? '' : s).replace(/[&<>"']/g, function(ch) {
+  return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch];
+ });
+}
+function tnrDueLabel(it) {
+ if (it.is_today) return '<span class="tnr-due tnr-due-today">今日</span>';
+ return '<span class="tnr-due">已过 ' + it.days_overdue + ' 天</span>';
+}
+function tnrItemHtml(it, isOther) {
+ const wd = WD_ZH[parseDate(it.date).getDay()] || '';
+ const pet = [it.pet_name, GENDER_ZH[it.pet_gender] || ''].filter(Boolean).join('·');
+ const contact = [it.customer_name, it.phone].filter(Boolean).join(' · ');
+ const idLabel = it.app_id ? ('申请 #' + it.app_id) : ('预约 #' + it.appt_id);
+ let meta = '';
+ if (it.app_id) meta += '申请 ' + tnrEsc(it.app_status_zh || '—') + ' · ';
+ meta += '预约 ' + tnrEsc(it.appt_status_zh || '—');
+ const inner =
+  '<div class="tnr-item-top"><strong>' + tnrEsc(idLabel) + '</strong>' +
+  (isOther && it.reason ? '<span class="tnr-reason">' + tnrEsc(it.reason) + '</span>' : '') +
+  tnrDueLabel(it) + '</div>' +
+  '<div class="tnr-item-line">' + tnrEsc(it.date) + ' ' + wd + ' ' + tnrEsc(it.time) +
+  (it.store_short ? ' · ' + tnrEsc(it.store_short) : '') + '</div>' +
+  (contact || pet ? '<div class="tnr-item-line">' + tnrEsc(contact || '—') +
+   (pet ? '<span class="tnr-item-pet">' + tnrEsc(pet) + '</span>' : '') + '</div>' : '') +
+  '<div class="tnr-item-meta">' + meta + '</div>';
+ if (it.url) {
+  return '<a class="tnr-item" href="' + tnrEsc(it.url) + '" title="到 TNR 审核页处理此申请">' + inner + '</a>';
+ }
+ return '<a class="tnr-item" href="javascript:void(0)" data-jump-date="' + tnrEsc(it.date) +
+  '" data-jump-appt="' + it.appt_id + '" title="在日历中定位这条预约">' + inner + '</a>';
+}
+function renderTnrPhotos(data) {
+ const items = data.items || [];
+ const others = data.others || [];
+ const badge = document.getElementById('tnr-photo-badge');
+ const btn = document.getElementById('tnr-photo-btn');
+ badge.textContent = data.count > 99 ? '99+' : String(data.count || 0);
+ badge.style.display = data.count ? '' : 'none';
+ btn.classList.toggle('is-empty', !data.count);
+ document.getElementById('tnr-drawer-count').textContent = '共 ' + (data.count || 0) + ' 条';
+ const storeLabel = store || '全部门店';
+ const rangeLabel = tnrPhotoRange === '30d' ? '近 30 天' : '全部日期';
+ document.getElementById('tnr-drawer-sub').textContent =
+  storeLabel + ' · ' + rangeLabel + ' · 预约日已到、尚未上传术后资料';
+
+ let html = '';
+ if (items.length) {
+  html += items.map(function(it) { return tnrItemHtml(it, false); }).join('');
+ } else {
+  html += '<div class="tnr-empty">暂无待传照的 TNR 申请</div>';
+ }
+ if (others.length) {
+  html += '<div class="tnr-others">' +
+   '<button type="button" class="tnr-others-toggle" id="tnr-others-toggle">' +
+   (tnrOthersOpen ? '▾' : '▸') + ' 其他历史待核对（' + others.length + ' 条，不计入提醒）</button>' +
+   '<div class="tnr-others-list" id="tnr-others-list" style="' + (tnrOthersOpen ? '' : 'display:none;') + '">' +
+   '<div class="tnr-others-note">隔离区 / 已拒绝的申请，或未关联申请的 TNR 预约。</div>' +
+   others.map(function(it) { return tnrItemHtml(it, true); }).join('') +
+   '</div></div>';
+ }
+ document.getElementById('tnr-drawer-body').innerHTML = html;
+}
+async function loadTnrPhotos() {
+ const reqId = ++tnrPhotoReq;
+ const url = '/api/calendar/tnr-missing-photos?store=' + encodeURIComponent(store) +
+  '&range=' + encodeURIComponent(tnrPhotoRange);
+ try {
+  const res = await fetch(url, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  if (reqId !== tnrPhotoReq) return;
+  renderTnrPhotos(data);
+ } catch (err) {
+  if (reqId !== tnrPhotoReq) return;
+  document.getElementById('tnr-drawer-body').innerHTML =
+   '<div class="tnr-empty">加载失败，请点「刷新」重试</div>';
+ }
+}
+function openTnrDrawer() {
+ closePopup();
+ document.getElementById('tnr-drawer').classList.add('open');
+ document.getElementById('tnr-drawer').setAttribute('aria-hidden', 'false');
+ document.getElementById('tnr-drawer-mask').classList.add('open');
+ loadTnrPhotos();
+}
+function closeTnrDrawer() {
+ document.getElementById('tnr-drawer').classList.remove('open');
+ document.getElementById('tnr-drawer').setAttribute('aria-hidden', 'true');
+ document.getElementById('tnr-drawer-mask').classList.remove('open');
+}
+async function jumpToCalendarAppt(dateStr, apptId) {
+ closeTnrDrawer();
+ curDate = parseDate(dateStr);
+ view = 'day';
+ document.querySelectorAll('.view-sw button').forEach(function(b) {
+  b.classList.toggle('active', b.dataset.view === 'day');
+ });
+ await fetchEvents();
+ const el = document.querySelector('.cal-event[data-appt-id="' + apptId + '"]');
+ if (!el) { toast('当天日历中未找到这条预约'); return; }
+ el.classList.add('tnr-jump-flash');
+ const sc = document.getElementById('week-scroll');
+ if (sc) sc.scrollTop = Math.max(0, el.offsetTop - 80);
+ setTimeout(function() { el.classList.remove('tnr-jump-flash'); }, 2400);
+}
+
+document.getElementById('tnr-photo-btn').addEventListener('click', function(e) {
+ e.stopPropagation();
+ openTnrDrawer();
+});
+document.getElementById('tnr-drawer-close').addEventListener('click', closeTnrDrawer);
+document.getElementById('tnr-drawer-mask').addEventListener('click', closeTnrDrawer);
+document.getElementById('tnr-refresh-btn').addEventListener('click', loadTnrPhotos);
+document.querySelectorAll('#tnr-range-sw button').forEach(function(b) {
+ b.addEventListener('click', function() {
+  tnrPhotoRange = b.getAttribute('data-range');
+  document.querySelectorAll('#tnr-range-sw button').forEach(function(x) {
+   x.classList.toggle('active', x === b);
+  });
+  loadTnrPhotos();
+ });
+});
+document.getElementById('tnr-drawer').addEventListener('click', function(e) {
+ e.stopPropagation();
+ const toggle = e.target.closest ? e.target.closest('#tnr-others-toggle') : null;
+ if (toggle) {
+  tnrOthersOpen = !tnrOthersOpen;
+  const list = document.getElementById('tnr-others-list');
+  if (list) list.style.display = tnrOthersOpen ? '' : 'none';
+  toggle.textContent = toggle.textContent.replace(/^[▸▾]/, tnrOthersOpen ? '▾' : '▸');
+  return;
+ }
+ const jump = e.target.closest ? e.target.closest('[data-jump-date]') : null;
+ if (jump) {
+  e.preventDefault();
+  jumpToCalendarAppt(jump.getAttribute('data-jump-date'), jump.getAttribute('data-jump-appt'));
+ }
+});
+document.addEventListener('keydown', function(e) {
+ if ((e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27) &&
+     document.getElementById('tnr-drawer').classList.contains('open')) {
+  closeTnrDrawer();
+ }
+});
+// 从审核页补传照片回来后，切回本页自动刷新计数
+document.addEventListener('visibilitychange', function() {
+ if (!document.hidden) loadTnrPhotos();
+});
+
 // ── 初始化 ──
 fetchEvents();
+loadTnrPhotos();
 </script>

@@ -501,5 +501,48 @@
 
 {% include "includes/admin_tnr_body.html" %}
 <script src="/static/tnr_surgery_drop.js?v=1"></script>
+<style>
+  /* 从日历「TNR 待传照」/ 预约弹窗跳过来的申请卡片 */
+  body .apps-grid .card.tnr-focus {
+    outline: 2px solid var(--accent-amber) !important;
+    outline-offset: 2px;
+    background: #fbf6ec !important;
+    -webkit-transition: background 1.2s ease;
+    transition: background 1.2s ease;
+  }
+  .tnr-focus-tip {
+    display: inline-block; margin-left: 8px; padding: 1px 8px;
+    font-size: 9pt; letter-spacing: 1px; color: var(--accent-amber);
+    border: 0.5px solid var(--accent-amber); background: var(--paper);
+  }
+</style>
+<script>
+(function () {
+  var m = /^#app-(\d+)$/.exec(window.location.hash || '');
+  if (!m) return;
+  function focusCard() {
+    var card = document.getElementById('app-' + m[1]);
+    if (!card) return;
+    card.className += ' tnr-focus';
+    var idEl = card.querySelector('.admin-app-lines strong');
+    if (idEl && !card.querySelector('.tnr-focus-tip')) {
+      var tip = document.createElement('span');
+      tip.className = 'tnr-focus-tip';
+      tip.textContent = '定位到此申请';
+      idEl.parentNode.insertBefore(tip, idEl.nextSibling);
+    }
+    try {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (e) {
+      card.scrollIntoView(true);
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', focusCard);
+  } else {
+    focusCard();
+  }
+})();
+</script>
 
 {% endblock %}
