@@ -1,0 +1,84 @@
+{% extends "uk/_base.html" %}
+{% block title %}价目表 · 大风动物医院{% endblock %}
+
+{% block body %}
+{% include "uk/_price_list_style.html" %}
+
+<div class="pl-breadcrumb">
+  <a href="/admin/inventory{% if is_superadmin %}?store={{ pl_store }}{% endif %}">库存管理</a><span class="sep">/</span>
+  <span>价目表</span>
+</div>
+
+<div class="pl-head">
+  <h1>
+    价目表
+    <span class="sub">{{ pl_store }} · 对外明码标价 · 价格随库存售价实时更新</span>
+  </h1>
+  <div class="actions">
+    <a href="/admin/inventory{% if is_superadmin %}?store={{ pl_store }}{% endif %}" class="uk-btn ghost sm">返回库存</a>
+  </div>
+</div>
+
+<hr class="pl-rule-double"/>
+
+{% if is_superadmin %}
+<div class="pl-store-bar">
+  门店：
+  {% for s in stores %}
+  <a href="?store={{ s }}" class="{% if pl_store == s %}active{% endif %}">{{ s }}</a>
+  {% endfor %}
+  <span class="hint">价目表按门店分开保存，价格按所属门店取</span>
+</div>
+{% else %}
+<div class="pl-store-bar">门店：<b style="color:var(--ink);">{{ pl_store }}</b></div>
+{% endif %}
+
+<div class="pl-layout">
+  <div class="pl-main">
+    {% if lists %}
+      {% for pl in lists %}
+      <div class="pl-list-card">
+        <div>
+          <a class="nm" href="/admin/price-lists/{{ pl.id }}">{{ pl.name }}</a>
+          <div class="meta">
+            对外标题：{{ pl.title or pl.name }} · 已选 {{ pl.entries|length }} 项
+            {% if pl.updated_at %}· 更新于 {{ (pl.updated_at|bjtime).strftime('%Y-%m-%d %H:%M') }}{% endif %}{% if pl.updated_by %} · {{ pl.updated_by }}{% endif %}
+          </div>
+        </div>
+        <div class="ops">
+          <a href="/admin/price-lists/{{ pl.id }}" class="uk-btn ghost sm">配置</a>
+          <a href="/admin/price-lists/{{ pl.id }}/preview" class="uk-btn primary sm">预览</a>
+        </div>
+      </div>
+      {% endfor %}
+      <div class="pl-foot">共 {{ lists|length }} 份</div>
+    {% else %}
+      <div class="pl-empty">暂无价目表 · 可在右侧新建价目表</div>
+    {% endif %}
+  </div>
+
+  <aside class="pl-side">
+    <div class="pl-side-block">
+      <h3>新建价目表</h3>
+      <form method="post" action="/admin/price-lists/create">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <input type="hidden" name="store" value="{{ pl_store }}"/>
+        <label>名称（后台识别用）</label>
+        <input type="text" name="name" maxlength="120" required placeholder="如：门店公示总价目表"/>
+        <label>对外标题（可留空，默认同名称）</label>
+        <input type="text" name="title" maxlength="160" placeholder="如：服务项目价目表"/>
+        <div style="margin-top:16px;">
+          <button type="submit" class="uk-btn primary sm">＋ 新建</button>
+        </div>
+      </form>
+    </div>
+    <div class="pl-side-block">
+      <h3>说明</h3>
+      <div class="fine">
+        价目表只保存挑选的项目与显示设置，不保存价格。每次预览或导出都按本店最新售价生成。
+        已下架或售价为 0 的项目会在配置页标黄，并在对外版本中自动跳过。
+      </div>
+    </div>
+  </aside>
+</div>
+{% endblock %}

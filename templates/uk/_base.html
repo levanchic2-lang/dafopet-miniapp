@@ -189,6 +189,7 @@
   {% elif _path.startswith('/admin/invoices') %}
     {% set _active_tab = 'cashier' %}
   {% elif _path.startswith('/admin/inventory')
+        or _path.startswith('/admin/price-lists')
         or _path.startswith('/admin/stocktake') or _path.startswith('/admin/sales')
         or _path.startswith('/admin/feedback') or _path.startswith('/admin/packages')
         or _path.startswith('/admin/coupons') or _path.startswith('/admin/reports')
@@ -269,7 +270,7 @@
 
   {# 经营 #}
   <div class="uk-ribbon-icons {% if _active_tab=='business' %}active{% endif %}" data-tab-content="business">
-    <a class="uk-ribbon-icon {% if _path.startswith('/admin/inventory') %}current{% endif %}" href="/admin/inventory"><i data-lucide="package"></i>库存管理</a>
+    <a class="uk-ribbon-icon {% if _path.startswith('/admin/inventory') or _path.startswith('/admin/price-lists') %}current{% endif %}" href="/admin/inventory"><i data-lucide="package"></i>库存管理</a>
     <a class="uk-ribbon-icon {% if _path.startswith('/admin/stocktake') %}current{% endif %}" href="/admin/stocktake"><i data-lucide="bar-chart-3"></i>循环盘点</a>
     <a class="uk-ribbon-icon {% if _path.startswith('/admin/packages') %}current{% endif %}" href="/admin/packages"><i data-lucide="ticket"></i>套餐目录</a>
     <a class="uk-ribbon-icon {% if _path.startswith('/admin/coupons') %}current{% endif %}" href="/admin/coupons"><i data-lucide="ticket"></i>优惠券</a>

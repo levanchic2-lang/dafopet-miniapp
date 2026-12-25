@@ -2711,6 +2711,45 @@ def _try_sqlite_migrations() -> None:
             except Exception as _e:
                 print(f"[migrations] walk-in registration tables skipped: {_e}")
 
+            # 对外价目表：独立新表，不改 inventory_items / package_products。
+            try:
+                conn.execute(text(
+                    "CREATE TABLE IF NOT EXISTS price_lists ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "store VARCHAR(40) DEFAULT '', "
+                    "name VARCHAR(120) DEFAULT '', "
+                    "title VARCHAR(160) DEFAULT '', "
+                    "subtitle VARCHAR(300) DEFAULT '', "
+                    "footer_note TEXT DEFAULT '', "
+                    "group_order_json TEXT DEFAULT '[]', "
+                    "created_by VARCHAR(80) DEFAULT '', "
+                    "updated_by VARCHAR(80) DEFAULT '', "
+                    "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+                    "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP"
+                    ")"
+                ))
+                conn.execute(text(
+                    "CREATE TABLE IF NOT EXISTS price_list_entries ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "price_list_id INTEGER NOT NULL REFERENCES price_lists(id) ON DELETE CASCADE, "
+                    "source_kind VARCHAR(20) DEFAULT 'item', "
+                    "source_id INTEGER NOT NULL, "
+                    "display_name VARCHAR(200) DEFAULT '', "
+                    "group_name VARCHAR(80) DEFAULT '', "
+                    "note VARCHAR(300) DEFAULT '', "
+                    "sort_order INTEGER DEFAULT 0, "
+                    "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+                    "CONSTRAINT uq_price_list_entry_source UNIQUE (price_list_id, source_kind, source_id)"
+                    ")"
+                ))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_price_lists_store ON price_lists(store)"))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_price_list_entries_price_list_id "
+                    "ON price_list_entries(price_list_id)"
+                ))
+            except Exception as _e:
+                print(f"[migrations] price list tables skipped: {_e}")
+
             # 套餐核销安全：只加表和列，不改旧卡的次数、宠物、门店和价格。
             try:
                 conn.execute(text(
