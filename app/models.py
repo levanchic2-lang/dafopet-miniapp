@@ -2818,3 +2818,51 @@ class AiCsMediaCache(Base):
     media_id: Mapped[str] = mapped_column(String(128), default="")
     source_stamp: Mapped[str] = mapped_column(String(80), default="")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+
+
+class PriceList(Base):
+    """对外公示价目表配置。只存勾选与展示设置，价格每次按门店实时读取。"""
+    __tablename__ = "price_lists"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store: Mapped[str] = mapped_column(String(40), default="", index=True)   # 门店短名
+    name: Mapped[str] = mapped_column(String(120), default="")                # 后台管理用名称
+    title: Mapped[str] = mapped_column(String(160), default="")               # 对外标题
+    subtitle: Mapped[str] = mapped_column(String(300), default="")
+    footer_note: Mapped[str] = mapped_column(Text, default="")
+    # 展示分组顺序：JSON 字符串数组 ["手术", "疫苗", "套餐"]
+    group_order_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    entries = relationship(
+        "PriceListEntry", back_populates="price_list", cascade="all, delete-orphan",
+        order_by="PriceListEntry.sort_order, PriceListEntry.id",
+    )
+
+
+class PriceListEntry(Base):
+    """价目表里的一行。source_kind=item 指 inventory_items，package 指 package_products。
+
+    不建外键：来源被删时保留这一行，配置页提示「已删除」，导出时跳过。
+    """
+    __tablename__ = "price_list_entries"
+    __table_args__ = (
+        UniqueConstraint("price_list_id", "source_kind", "source_id", name="uq_price_list_entry_source"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    price_list_id: Mapped[int] = mapped_column(
+        ForeignKey("price_lists.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_kind: Mapped[str] = mapped_column(String(20), default="item")
+    source_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), default="")   # 空 = 用来源品名
+    group_name: Mapped[str] = mapped_column(String(80), default="")
+    note: Mapped[str] = mapped_column(String(300), default="")           # 对外说明，手填
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    price_list = relationship("PriceList", back_populates="entries")

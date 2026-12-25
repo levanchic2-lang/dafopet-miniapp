@@ -27576,6 +27576,492 @@ async def admin_inventory_transactions(
     })
 
 
+# ─────────────────────────────────────────────────────────────
+# 对外价目表（库存管理 → 价目表）
+# 只存勾选与展示配置；预览 / 导出时按价目表所属门店实时取价。
+# ─────────────────────────────────────────────────────────────
+
+_PRICE_LIST_STORES = ("横岗店", "东环店")
+_PRICE_LIST_PICK_LIMIT = 400
+
+
+def _price_list_category_labels() -> dict[str, str]:
+    return {k: v["label"] for k, v in INVENTORY_CATEGORIES.items()}
+
+
+def _price_list_store(request: Request, store: str = "") -> str:
+    """超管可切横岗店 / 东环店；员工锁本店。"""
+    from app.services.filming_mode import unmask_store
+    mine = _get_admin_store(request)
+    if mine:
+        if mine not in _PRICE_LIST_STORES:
+            raise HTTPException(400, "员工账号缺少有效门店归属，请联系管理员")
+        return mine
+    store = unmask_store((store or "").strip())
+    if store in _PRICE_LIST_STORES:
+        return store
+    fallback = request.session.get("admin_store", "") or ""
+    return fallback if fallback in _PRICE_LIST_STORES else _PRICE_LIST_STORES[0]
+
+
+def _load_price_list(db: Session, request: Request, list_id: int):
+    from app.models import PriceList
+    pl = db.get(PriceList, list_id)
+    if not pl:
+        raise HTTPException(404, "价目表不存在")
+    mine = _get_admin_store(request)
+    if mine and pl.store != mine:
+        raise HTTPException(403, "无权访问其他门店的价目表")
+    return pl
+
+
+def _price_list_today() -> tuple[str, str]:
+    from app.time_utils import beijing_today
+    d = beijing_today()
+    return f"{d.year}年{d.month}月{d.day}日", d.isoformat()
+
+
+def _price_list_render(db: Session, pl) -> tuple[str, list[dict], int]:
+    from app.services import price_list as pls
+    rows = pls.build_rows(db, pl, _price_list_category_labels())
+    groups = pls.public_groups(pl, rows)
+    today_text, _ = _price_list_today()
+    html = pls.build_html(pl, groups, _brand_settings(db), today_text)
+    skipped = sum(1 for r in rows if r["issue"])
+    return html, groups, skipped
+
+
+async def _price_list_bundle(db: Session, pl) -> tuple[dict, list[dict], int]:
+    from app.services import price_list as pls
+    html, groups, skipped = _price_list_render(db, pl)
+    bundle = await asyncio.to_thread(pls.render_bundle, html)
+    return bundle, groups, skipped
+
+
+def _price_list_download(data: bytes, media_type: str, filename: str, inline: bool = False) -> Response:
+    disp = "inline" if inline else "attachment"
+    return Response(
+        content=data, media_type=media_type,
+        headers={
+            "Content-Disposition": f"{disp}; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/admin/price-lists", response_class=HTMLResponse)
+async def admin_price_lists(request: Request, db: Session = Depends(get_db), store: str = ""):
+    require_admin(request)
+    from app.models import PriceList
+    pl_store = _price_list_store(request, store)
+    lists = (db.query(PriceList).filter(PriceList.store == pl_store)
+             .order_by(PriceList.updated_at.desc(), PriceList.id.desc()).all())
+    return templates.TemplateResponse(request, "uk/price_lists.html", {
+        "request": request,
+        "lists": lists,
+        "pl_store": pl_store,
+        "stores": _PRICE_LIST_STORES,
+        "is_superadmin": request.session.get("admin_role") == "superadmin",
+        "csrf_token": _get_csrf_token(request),
+        "title": "价目表",
+    })
+
+
+@app.post("/admin/price-lists/create")
+async def admin_price_list_create(
+    request: Request, db: Session = Depends(get_db),
+    csrf_token: str = Form(""), store: str = Form(""),
+    name: str = Form(""), title: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    from app.models import PriceList
+    from app.services.price_list import DEFAULT_FOOTER
+    pl_store = _price_list_store(request, store)
+    name = name.strip()[:120]
+    if not name:
+        return RedirectResponse(f"/admin/price-lists?store={quote(pl_store)}&err={quote('请填写价目表名称')}", 303)
+    operator = request.session.get("admin_username", "")
+    pl = PriceList(
+        store=pl_store, name=name, title=(title.strip() or name)[:160],
+        subtitle="明码标价 · 诚信服务", footer_note=DEFAULT_FOOTER,
+        created_by=operator, updated_by=operator,
+    )
+    db.add(pl)
+    db.flush()
+    _audit(db, request, "price_list_create", detail={"id": pl.id, "store": pl_store, "name": name})
+    db.commit()
+    return RedirectResponse(f"/admin/price-lists/{pl.id}?msg={quote('已新建价目表，请挑选品目')}", 303)
+
+
+@app.get("/admin/price-lists/{list_id}", response_class=HTMLResponse)
+async def admin_price_list_detail(list_id: int, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    from app.services import price_list as pls
+    pl = _load_price_list(db, request, list_id)
+    rows = pls.build_rows(db, pl, _price_list_category_labels())
+    group_names = pls.ordered_group_names(pl, rows)
+    grouped = []
+    for g in group_names:
+        members = sorted((r for r in rows if r["group"] == g),
+                         key=lambda r: (r["entry"].sort_order or 0, r["entry"].id or 0))
+        grouped.append({"name": g, "rows": members})
+    return templates.TemplateResponse(request, "uk/price_list_detail.html", {
+        "request": request,
+        "pl": pl,
+        "grouped": grouped,
+        "total": len(rows),
+        "issue_count": sum(1 for r in rows if r["issue"]),
+        "csrf_token": _get_csrf_token(request),
+        "title": pl.name or "价目表",
+    })
+
+
+@app.post("/admin/price-lists/{list_id}/meta")
+async def admin_price_list_meta(
+    list_id: int, request: Request, db: Session = Depends(get_db),
+    csrf_token: str = Form(""), name: str = Form(""), title: str = Form(""),
+    subtitle: str = Form(""), footer_note: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    pl = _load_price_list(db, request, list_id)
+    if not name.strip():
+        return RedirectResponse(f"/admin/price-lists/{pl.id}?err={quote('名称不能为空')}", 303)
+    pl.name = name.strip()[:120]
+    pl.title = title.strip()[:160]
+    pl.subtitle = subtitle.strip()[:300]
+    pl.footer_note = footer_note.strip()[:2000]
+    pl.updated_by = request.session.get("admin_username", "")
+    _audit(db, request, "price_list_meta", detail={"id": pl.id, "name": pl.name})
+    db.commit()
+    return RedirectResponse(f"/admin/price-lists/{pl.id}?msg={quote('已保存标题与落款')}", 303)
+
+
+@app.post("/admin/price-lists/{list_id}/delete")
+async def admin_price_list_delete(
+    list_id: int, request: Request, db: Session = Depends(get_db), csrf_token: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    pl = _load_price_list(db, request, list_id)
+    store, name = pl.store, pl.name
+    db.delete(pl)
+    _audit(db, request, "price_list_delete", detail={"id": list_id, "store": store, "name": name})
+    db.commit()
+    return RedirectResponse(f"/admin/price-lists?store={quote(store)}&msg={quote('已删除价目表：' + name)}", 303)
+
+
+@app.post("/admin/price-lists/{list_id}/entries/save")
+async def admin_price_list_entries_save(list_id: int, request: Request, db: Session = Depends(get_db)):
+    """保存对外名称 / 分组 / 排序 / 说明，以及分组顺序与移除。"""
+    require_admin(request)
+    form = await request.form()
+    _require_csrf(request, str(form.get("csrf_token") or ""))
+    pl = _load_price_list(db, request, list_id)
+    by_id = {e.id: e for e in pl.entries}
+
+    def _int(v, default=0):
+        try:
+            return int(float(str(v).strip()))
+        except (TypeError, ValueError):
+            return default
+
+    ids = form.getlist("entry_id")
+    names = form.getlist("display_name")
+    groups = form.getlist("group_name")
+    sorts = form.getlist("sort_order")
+    notes = form.getlist("note")
+    for i, raw in enumerate(ids):
+        e = by_id.get(_int(raw, -1))
+        if not e:
+            continue
+        if i < len(names):
+            e.display_name = str(names[i]).strip()[:200]
+        if i < len(groups):
+            e.group_name = str(groups[i]).strip()[:80]
+        if i < len(sorts):
+            e.sort_order = _int(sorts[i], e.sort_order or 0)
+        if i < len(notes):
+            e.note = str(notes[i]).strip()[:300]
+    removed = 0
+    for raw in form.getlist("remove_entry_id"):
+        e = by_id.get(_int(raw, -1))
+        if e and e in pl.entries:
+            pl.entries.remove(e)
+            removed += 1
+
+    g_names = form.getlist("group_names")
+    g_orders = form.getlist("group_orders")
+    ranked = []
+    for i, g in enumerate(g_names):
+        g = str(g).strip()
+        if g:
+            ranked.append((_int(g_orders[i] if i < len(g_orders) else 0, i), i, g))
+    order = []
+    for _, _, g in sorted(ranked):
+        if g not in order:
+            order.append(g)
+    pl.group_order_json = json.dumps(order, ensure_ascii=False)
+    pl.updated_by = request.session.get("admin_username", "")
+    pl.updated_at = datetime.utcnow()
+    _audit(db, request, "price_list_entries_save", detail={"id": pl.id, "removed": removed})
+    db.commit()
+    msg = "已保存显示设置" + (f"，移除 {removed} 项" if removed else "")
+    return RedirectResponse(f"/admin/price-lists/{pl.id}?msg={quote(msg)}", 303)
+
+
+def _price_list_pick_items(db: Session, store: str, *, category: str, subcategory: str, q: str, show_all: bool):
+    from app.services import price_list as pls
+    query = pls.selectable_filter(pls.store_items_query(db, store), show_all=show_all)
+    if category:
+        query = query.filter(InventoryItem.category == category)
+    if subcategory:
+        query = query.filter(InventoryItem.subcategory == subcategory)
+    if q:
+        query = query.filter(InventoryItem.name.ilike(f"%{q}%"))
+    items = query.order_by(InventoryItem.category, InventoryItem.subcategory, InventoryItem.name).all()
+    return [it for it in items if pls.selectable_price_ok(it, store, show_all)]
+
+
+@app.get("/admin/price-lists/{list_id}/pick", response_class=HTMLResponse)
+async def admin_price_list_pick(
+    list_id: int, request: Request, db: Session = Depends(get_db),
+    category: str = "", subcategory: str = "", q: str = "", show_all: str = "",
+):
+    require_admin(request)
+    from app.services import price_list as pls
+    from app.services.pricing import effective_sell_price
+    pl = _load_price_list(db, request, list_id)
+    q = (q or "").strip()
+    show = show_all == "1"
+    items = _price_list_pick_items(db, pl.store, category=category, subcategory=subcategory, q=q, show_all=show)
+    selected_items = {e.source_id for e in pl.entries if e.source_kind == "item"}
+    selected_pkgs = {e.source_id for e in pl.entries if e.source_kind == "package"}
+    labels = _price_list_category_labels()
+    cat_counts: dict[str, list[int]] = {}
+    for it in _price_list_pick_items(db, pl.store, category="", subcategory="", q="", show_all=show):
+        c = cat_counts.setdefault(it.category or "", [0, 0])
+        c[0] += 1
+        if it.id in selected_items:
+            c[1] += 1
+    cat_rows = [
+        {"key": k, "label": labels.get(k, k or "未分类"), "total": v[0], "selected": v[1]}
+        for k, v in sorted(cat_counts.items(), key=lambda kv: list(labels).index(kv[0]) if kv[0] in labels else 99)
+    ]
+    view = []
+    for it in items[:_PRICE_LIST_PICK_LIMIT]:
+        flags = []
+        if not it.is_active:
+            flags.append("已下架")
+        if effective_sell_price(it, pl.store) <= 0:
+            flags.append("0 元")
+        if it.is_controlled:
+            flags.append("管控")
+        if it.category == "consumable":
+            flags.append("耗材")
+        view.append({
+            "id": it.id, "name": it.name,
+            "category": labels.get(it.category, it.category or ""),
+            "subcategory": INVENTORY_CATEGORIES.get(it.category, {}).get("subs", {}).get(it.subcategory, it.subcategory or ""),
+            "unit": pls.clean_unit(it.unit),
+            "price": pls.format_price(effective_sell_price(it, pl.store)),
+            "flags": flags,
+            "checked": it.id in selected_items,
+        })
+    packages = [{
+        "id": p.id, "name": p.name,
+        "category": pls.PACKAGE_CATEGORY_ZH.get(p.category, "其他"),
+        "unit": pls.package_unit(p),
+        "price": pls.format_price(p.sell_price or 0),
+        "zero": float(p.sell_price or 0) <= 0,
+        "checked": p.id in selected_pkgs,
+    } for p in pls.store_packages(db, pl.store)]
+    return templates.TemplateResponse(request, "uk/price_list_pick.html", {
+        "request": request,
+        "pl": pl,
+        "items": view,
+        "match_total": len(items),
+        "truncated": len(items) > _PRICE_LIST_PICK_LIMIT,
+        "limit": _PRICE_LIST_PICK_LIMIT,
+        "packages": packages,
+        "cat_rows": cat_rows,
+        "categories": INVENTORY_CATEGORIES,
+        "category": category, "subcategory": subcategory, "q": q, "show_all": "1" if show else "",
+        "selected_count": len(pl.entries),
+        "csrf_token": _get_csrf_token(request),
+        "title": "挑选品目",
+    })
+
+
+def _price_list_pick_back(pl, form) -> str:
+    from urllib.parse import urlencode
+    params = {k: str(form.get(k) or "") for k in ("category", "subcategory", "q", "show_all")}
+    params = {k: v for k, v in params.items() if v}
+    return f"/admin/price-lists/{pl.id}/pick" + (f"?{urlencode(params)}" if params else "")
+
+
+def _price_list_sync(db: Session, pl, kind: str, visible: set[int], checked: set[int], sources: dict) -> tuple[int, int]:
+    from app.services import price_list as pls
+    labels = _price_list_category_labels()
+    added = removed = 0
+    for sid in visible:
+        if sid in checked and sid in sources:
+            if pls.add_entry(db, pl, kind, sources[sid], labels):
+                added += 1
+        elif sid not in checked:
+            if pls.remove_entry(pl, kind, sid):
+                removed += 1
+    return added, removed
+
+
+def _form_ids(form, key: str) -> set[int]:
+    out = set()
+    for v in form.getlist(key):
+        try:
+            out.add(int(v))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+@app.post("/admin/price-lists/{list_id}/pick")
+async def admin_price_list_pick_save(list_id: int, request: Request, db: Session = Depends(get_db)):
+    """保存本页勾选：页面上可见的行，勾上的加入，没勾的移出。"""
+    require_admin(request)
+    from app.services import price_list as pls
+    form = await request.form()
+    _require_csrf(request, str(form.get("csrf_token") or ""))
+    pl = _load_price_list(db, request, list_id)
+    vis_items = _form_ids(form, "visible_item_id")
+    vis_pkgs = _form_ids(form, "visible_package_id")
+    item_src = {}
+    if vis_items:
+        item_src = {i.id: i for i in pls.store_items_query(db, pl.store).filter(InventoryItem.id.in_(vis_items)).all()}
+    pkg_src = {p.id: p for p in pls.store_packages(db, pl.store) if p.id in vis_pkgs}
+    a1, r1 = _price_list_sync(db, pl, "item", vis_items, _form_ids(form, "item_id"), item_src)
+    a2, r2 = _price_list_sync(db, pl, "package", vis_pkgs, _form_ids(form, "package_id"), pkg_src)
+    pl.updated_by = request.session.get("admin_username", "")
+    pl.updated_at = datetime.utcnow()
+    _audit(db, request, "price_list_pick", detail={"id": pl.id, "added": a1 + a2, "removed": r1 + r2})
+    db.commit()
+    back = _price_list_pick_back(pl, form)
+    sep = "&" if "?" in back else "?"
+    return RedirectResponse(f"{back}{sep}msg={quote(f'已加入 {a1 + a2} 项，移出 {r1 + r2} 项')}", 303)
+
+
+@app.post("/admin/price-lists/{list_id}/bulk")
+async def admin_price_list_bulk(list_id: int, request: Request, db: Session = Depends(get_db)):
+    """整组批量：按大类 / 当前筛选结果 / 全部套餐 加入或移出。"""
+    require_admin(request)
+    from app.services import price_list as pls
+    form = await request.form()
+    _require_csrf(request, str(form.get("csrf_token") or ""))
+    pl = _load_price_list(db, request, list_id)
+    action = str(form.get("action") or "")
+    scope = str(form.get("scope") or "items")
+    if action not in ("add", "remove"):
+        raise HTTPException(400, "无效操作")
+    labels = _price_list_category_labels()
+    count = 0
+    if scope == "packages":
+        sources = pls.store_packages(db, pl.store)
+        kind = "package"
+    else:
+        show_all = str(form.get("show_all") or "") == "1"
+        if "bulk_category" in form:
+            filters = {"category": str(form.get("bulk_category") or ""), "subcategory": "", "q": ""}
+        else:
+            filters = {
+                "category": str(form.get("category") or ""),
+                "subcategory": str(form.get("subcategory") or ""),
+                "q": str(form.get("q") or "").strip(),
+            }
+        sources = _price_list_pick_items(db, pl.store, show_all=show_all, **filters)
+        kind = "item"
+    for src in sources:
+        if action == "add":
+            count += 1 if pls.add_entry(db, pl, kind, src, labels) else 0
+        else:
+            count += 1 if pls.remove_entry(pl, kind, src.id) else 0
+    pl.updated_by = request.session.get("admin_username", "")
+    pl.updated_at = datetime.utcnow()
+    _audit(db, request, "price_list_bulk", detail={"id": pl.id, "action": action, "scope": scope, "count": count})
+    db.commit()
+    back = _price_list_pick_back(pl, form)
+    sep = "&" if "?" in back else "?"
+    verb = "加入" if action == "add" else "移出"
+    return RedirectResponse(f"{back}{sep}msg={quote(f'已批量{verb} {count} 项')}", 303)
+
+
+@app.get("/admin/price-lists/{list_id}/preview", response_class=HTMLResponse)
+async def admin_price_list_preview(list_id: int, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    pl = _load_price_list(db, request, list_id)
+    try:
+        bundle, groups, skipped = await _price_list_bundle(db, pl)
+        render_err = ""
+    except Exception as exc:  # 缺 weasyprint / 字体等环境问题时给出可读提示
+        logging.getLogger("price_list").exception("price list render failed")
+        bundle, groups, skipped, render_err = {"key": "", "pngs": []}, [], 0, f"生成失败：{exc}"
+    return templates.TemplateResponse(request, "uk/price_list_preview.html", {
+        "request": request,
+        "pl": pl,
+        "pages": len(bundle["pngs"]),
+        "ver": bundle["key"],
+        "row_count": sum(len(g["rows"]) for g in groups),
+        "group_count": len(groups),
+        "skipped": skipped,
+        "render_err": render_err,
+        "title": "价目表预览",
+    })
+
+
+@app.get("/admin/price-lists/{list_id}/page/{page_no}.png")
+async def admin_price_list_page_png(list_id: int, page_no: int, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    pl = _load_price_list(db, request, list_id)
+    bundle, _, _ = await _price_list_bundle(db, pl)
+    if page_no < 1 or page_no > len(bundle["pngs"]):
+        raise HTTPException(404, "页码不存在")
+    return Response(content=bundle["pngs"][page_no - 1], media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/price-lists/{list_id}/export.pdf")
+async def admin_price_list_export_pdf(list_id: int, request: Request, db: Session = Depends(get_db), inline: str = ""):
+    require_admin(request)
+    from app.services.price_list import file_stem
+    pl = _load_price_list(db, request, list_id)
+    bundle, _, _ = await _price_list_bundle(db, pl)
+    stem = file_stem(pl, _price_list_today()[1])
+    return _price_list_download(bundle["pdf"], "application/pdf", f"{stem}.pdf", inline=inline == "1")
+
+
+@app.get("/admin/price-lists/{list_id}/export.png")
+async def admin_price_list_export_png(list_id: int, request: Request, db: Session = Depends(get_db)):
+    """单页直接下载该页；多页拼接为一张长图。"""
+    require_admin(request)
+    from app.services.price_list import file_stem, stitch_long_image
+    pl = _load_price_list(db, request, list_id)
+    bundle, _, _ = await _price_list_bundle(db, pl)
+    pngs = bundle["pngs"]
+    data = pngs[0] if len(pngs) == 1 else await asyncio.to_thread(stitch_long_image, pngs)
+    stem = file_stem(pl, _price_list_today()[1])
+    suffix = "" if len(pngs) == 1 else "_长图"
+    return _price_list_download(data, "image/png", f"{stem}{suffix}.png")
+
+
+@app.get("/admin/price-lists/{list_id}/export.zip")
+async def admin_price_list_export_zip(list_id: int, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    from app.services.price_list import file_stem, zip_pngs
+    pl = _load_price_list(db, request, list_id)
+    bundle, _, _ = await _price_list_bundle(db, pl)
+    stem = file_stem(pl, _price_list_today()[1])
+    return _price_list_download(zip_pngs(bundle["pngs"], stem), "application/zip", f"{stem}_分页图片.zip")
+
+
 @app.get("/admin/inventory/create", response_class=HTMLResponse)
 async def admin_inventory_create_form(request: Request, db: Session = Depends(get_db)):
     require_admin(request)

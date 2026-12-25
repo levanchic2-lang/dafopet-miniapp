@@ -1,0 +1,128 @@
+{% extends "uk/_base.html" %}
+{% block title %}{{ pl.name }} · 价目表 · 大风动物医院{% endblock %}
+
+{% block body %}
+{% include "uk/_price_list_style.html" %}
+
+<div class="pl-breadcrumb">
+  <a href="/admin/inventory">库存管理</a><span class="sep">/</span>
+  <a href="/admin/price-lists?store={{ pl.store }}">价目表</a><span class="sep">/</span>
+  <span>{{ pl.name }}</span>
+</div>
+
+<div class="pl-head">
+  <h1>
+    {{ pl.name }}
+    <span class="sub">{{ pl.store }} · 已选 {{ total }} 项{% if issue_count %} · <span style="color:var(--accent-amber);font-style:normal;">{{ issue_count }} 项暂不能对外展示</span>{% endif %}</span>
+  </h1>
+  <div class="actions">
+    <a href="/admin/price-lists/{{ pl.id }}/pick" class="uk-btn ghost sm">挑选品目</a>
+    <a href="/admin/price-lists/{{ pl.id }}/preview" class="uk-btn primary sm">预览</a>
+  </div>
+</div>
+
+<hr class="pl-rule-double"/>
+
+{% if issue_count %}
+<div class="pl-warn">有 {{ issue_count }} 项已下架、售价为 0 或已删除，配置页已标黄。对外预览和导出时会自动跳过这些项目。</div>
+{% endif %}
+
+<div class="pl-layout">
+  <div class="pl-main">
+    {% if grouped %}
+    <form method="post" action="/admin/price-lists/{{ pl.id }}/entries/save">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+      {% for g in grouped %}
+      <div class="pl-group-head">
+        <span class="gname">{{ g['name'] }}</span>
+        <span class="gorder">
+          分组顺序
+          <input type="hidden" name="group_names" value="{{ g['name'] }}"/>
+          <input type="number" name="group_orders" value="{{ loop.index }}"/>
+        </span>
+      </div>
+      <table class="pl-tbl">
+        <colgroup>
+          <col class="c-name"/><col class="c-src"/><col class="c-group"/><col class="c-unit"/>
+          <col class="c-price"/><col class="c-note"/><col class="c-sort"/><col class="c-rm"/>
+        </colgroup>
+        <thead>
+          <tr>
+            <th>对外名称</th>
+            <th class="nowrap">来源</th>
+            <th>分组</th>
+            <th class="nowrap">单位</th>
+            <th class="num nowrap">当前售价</th>
+            <th>说明</th>
+            <th class="num nowrap">组内排序</th>
+            <th class="nowrap">移除</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in g['rows'] %}
+          <tr class="{% if r['issue'] %}issue{% endif %}">
+            <td>
+              <input type="hidden" name="entry_id" value="{{ r['entry'].id }}"/>
+              <input type="text" name="display_name" value="{{ r['entry'].display_name }}" placeholder="{{ r['source_name'] or '已删除' }}" maxlength="200"/>
+              {% if r['issue'] %}<div class="pl-flag">{{ r['issue'] }}</div>{% endif %}
+            </td>
+            <td class="mute" title="{{ r['kind_label'] }}{% if r['source_name'] %} · {{ r['source_name'] }}{% endif %}">{{ r['kind_label'] }}{% if r['source_name'] and r['entry'].display_name %} · {{ r['source_name'] }}{% endif %}</td>
+            <td><input type="text" name="group_name" value="{{ r['entry'].group_name or r['group'] }}" maxlength="80"/></td>
+            <td class="mute nowrap">{{ r['unit'] or '—' }}</td>
+            <td class="num nowrap">{{ r['price_text'] }}</td>
+            <td><input type="text" name="note" value="{{ r['entry'].note }}" placeholder="{{ r['note'] }}" maxlength="300"/></td>
+            <td class="num"><input class="sort" type="number" name="sort_order" value="{{ r['entry'].sort_order }}"/></td>
+            <td class="nowrap"><label class="rm"><input type="checkbox" name="remove_entry_id" value="{{ r['entry'].id }}"/> 移除</label></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endfor %}
+      <div style="margin:20px 0 8px;">
+        <button type="submit" class="uk-btn primary sm">保存显示设置</button>
+      </div>
+      <div class="pl-foot">共 {{ total }} 项 · 售价按本店当前有效售价实时读取，不写入价目表</div>
+    </form>
+    {% else %}
+      <div class="pl-empty">暂无已选项目 · 可在右侧挑选品目</div>
+    {% endif %}
+  </div>
+
+  <aside class="pl-side">
+    <div class="pl-side-block">
+      <h3>标题与落款</h3>
+      <form method="post" action="/admin/price-lists/{{ pl.id }}/meta">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <label>名称（后台识别用）</label>
+        <input type="text" name="name" value="{{ pl.name }}" maxlength="120" required/>
+        <label>对外标题</label>
+        <input type="text" name="title" value="{{ pl.title }}" maxlength="160"/>
+        <label>副标题</label>
+        <input type="text" name="subtitle" value="{{ pl.subtitle }}" maxlength="300"/>
+        <label>底部落款说明</label>
+        <textarea name="footer_note" maxlength="2000">{{ pl.footer_note }}</textarea>
+        <div style="margin-top:16px;">
+          <button type="submit" class="uk-btn sm">保存标题</button>
+        </div>
+      </form>
+    </div>
+    <div class="pl-side-block">
+      <h3>挑选与导出</h3>
+      <div class="btn-col">
+        <a href="/admin/price-lists/{{ pl.id }}/pick" class="uk-btn ghost sm">挑选品目与套餐</a>
+        <a href="/admin/price-lists/{{ pl.id }}/preview" class="uk-btn primary sm">预览成品</a>
+        <a href="/admin/price-lists/{{ pl.id }}/export.pdf" class="uk-btn ghost sm">下载打印版</a>
+        <a href="/admin/price-lists/{{ pl.id }}/export.png" class="uk-btn ghost sm">下载高清图片</a>
+      </div>
+    </div>
+    <div class="pl-side-block">
+      <h3>删除</h3>
+      <div class="fine" style="margin-bottom:10px;">删除后不可恢复。库存品目和套餐本身不受影响。</div>
+      <form method="post" action="/admin/price-lists/{{ pl.id }}/delete" onsubmit="return confirm('确定删除这份价目表？');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <button type="submit" class="uk-btn danger sm">删除价目表</button>
+      </form>
+    </div>
+  </aside>
+</div>
+{% endblock %}

@@ -1,0 +1,50 @@
+{% extends "uk/_base.html" %}
+{% block title %}预览 · {{ pl.name }} · 大风动物医院{% endblock %}
+
+{% block body %}
+{% include "uk/_price_list_style.html" %}
+
+<div class="pl-breadcrumb">
+  <a href="/admin/inventory">库存管理</a><span class="sep">/</span>
+  <a href="/admin/price-lists?store={{ pl.store }}">价目表</a><span class="sep">/</span>
+  <a href="/admin/price-lists/{{ pl.id }}">{{ pl.name }}</a><span class="sep">/</span>
+  <span>预览</span>
+</div>
+
+<div class="pl-head">
+  <h1>
+    预览
+    <span class="sub">{{ pl.store }} · {{ pl.title or pl.name }} · {{ group_count }} 组 · {{ row_count }} 项 · {{ pages }} 页</span>
+  </h1>
+  <div class="actions">
+    <a href="/admin/price-lists/{{ pl.id }}" class="uk-btn ghost sm">返回配置</a>
+    <a href="/admin/price-lists/{{ pl.id }}/export.pdf" class="uk-btn primary sm">下载打印版</a>
+    <a href="/admin/price-lists/{{ pl.id }}/export.png" class="uk-btn ghost sm">下载高清图片</a>
+    {% if pages > 1 %}
+    <a href="/admin/price-lists/{{ pl.id }}/export.zip" class="uk-btn ghost sm">下载分页图片</a>
+    {% endif %}
+    <a href="/admin/price-lists/{{ pl.id }}/export.pdf?inline=1" class="uk-btn ghost sm" target="_blank">打开打印版</a>
+  </div>
+</div>
+
+<hr class="pl-rule-double"/>
+
+{% if render_err %}
+<div class="uk-msg err">{{ render_err }}</div>
+{% endif %}
+{% if skipped %}
+<div class="pl-warn">已自动跳过 {{ skipped }} 项下架、零元或已删除的项目，对外版本不会印出这些项目。</div>
+{% endif %}
+
+<div class="pl-pages">
+  {% if pages %}
+    {% for n in range(1, pages + 1) %}
+    <div class="pl-page-label">第 {{ n }} 页 / 共 {{ pages }} 页</div>
+    <img src="/admin/price-lists/{{ pl.id }}/page/{{ n }}.png?v={{ ver }}" alt="价目表第 {{ n }} 页"/>
+    {% endfor %}
+  {% elif not render_err %}
+    <div class="pl-empty">暂无可预览的页面</div>
+  {% endif %}
+</div>
+<div class="pl-foot">预览按当前库存售价即时生成。改价后重新打开本页即可看到最新价格。</div>
+{% endblock %}

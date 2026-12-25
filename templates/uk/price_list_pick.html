@@ -1,0 +1,253 @@
+{% extends "uk/_base.html" %}
+{% block title %}挑选品目 · {{ pl.name }} · 大风动物医院{% endblock %}
+
+{% block body %}
+{% include "uk/_price_list_style.html" %}
+
+<div class="pl-breadcrumb">
+  <a href="/admin/inventory">库存管理</a><span class="sep">/</span>
+  <a href="/admin/price-lists?store={{ pl.store }}">价目表</a><span class="sep">/</span>
+  <a href="/admin/price-lists/{{ pl.id }}">{{ pl.name }}</a><span class="sep">/</span>
+  <span>挑选品目</span>
+</div>
+
+<div class="pl-head">
+  <h1>
+    挑选品目
+    <span class="sub">{{ pl.store }} · {{ pl.name }} · 已选 {{ selected_count }} 项</span>
+  </h1>
+  <div class="actions">
+    <a href="/admin/price-lists/{{ pl.id }}" class="uk-btn ghost sm">返回配置</a>
+    <a href="/admin/price-lists/{{ pl.id }}/preview" class="uk-btn primary sm">预览</a>
+  </div>
+</div>
+
+<hr class="pl-rule-double"/>
+
+<div class="pl-layout">
+  <div class="pl-main">
+    <form method="get" action="/admin/price-lists/{{ pl.id }}/pick" class="pl-filter">
+      <input type="search" name="q" value="{{ q }}" placeholder="按品名搜索"/>
+      <select name="category" id="pl-category">
+        <option value="">全部大类</option>
+        {% for key, cat in categories.items() %}
+        <option value="{{ key }}" {% if category == key %}selected{% endif %}>{{ cat['label'] }}</option>
+        {% endfor %}
+      </select>
+      <select name="subcategory" id="pl-subcategory">
+        <option value="">全部小类</option>
+        {% if category and category in categories %}
+          {% for sk, sl in categories[category]['subs'].items() %}
+          <option value="{{ sk }}" {% if subcategory == sk %}selected{% endif %}>{{ sl }}</option>
+          {% endfor %}
+        {% endif %}
+      </select>
+      <label class="chk"><input type="checkbox" name="show_all" value="1" {% if show_all %}checked{% endif %}/> 显示下架、零元、耗材和管控药品</label>
+      <button type="submit" class="uk-btn sm">筛选</button>
+      <a href="/admin/price-lists/{{ pl.id }}/pick" class="uk-btn ghost sm">清除</a>
+    </form>
+
+    <div class="pl-bulkbar">
+      <span>当前筛选 {{ match_total }} 项{% if truncated %} · 本页只列出前 {{ limit }} 项，整组勾选仍作用于全部筛选结果{% endif %}</span>
+      <form method="post" action="/admin/price-lists/{{ pl.id }}/bulk">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <input type="hidden" name="action" value="add"/>
+        <input type="hidden" name="scope" value="items"/>
+        <input type="hidden" name="category" value="{{ category }}"/>
+        <input type="hidden" name="subcategory" value="{{ subcategory }}"/>
+        <input type="hidden" name="q" value="{{ q }}"/>
+        {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+        <button type="submit" class="uk-btn ghost sm">勾选当前筛选结果</button>
+      </form>
+      <form method="post" action="/admin/price-lists/{{ pl.id }}/bulk">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <input type="hidden" name="action" value="remove"/>
+        <input type="hidden" name="scope" value="items"/>
+        <input type="hidden" name="category" value="{{ category }}"/>
+        <input type="hidden" name="subcategory" value="{{ subcategory }}"/>
+        <input type="hidden" name="q" value="{{ q }}"/>
+        {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+        <button type="submit" class="uk-btn ghost sm">取消当前筛选结果</button>
+      </form>
+      <button type="button" class="uk-btn ghost sm" id="pl-check-page">本页全选</button>
+      <button type="button" class="uk-btn ghost sm" id="pl-uncheck-page">本页全不选</button>
+    </div>
+
+    <form method="post" action="/admin/price-lists/{{ pl.id }}/pick" id="pl-pick-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+      <input type="hidden" name="category" value="{{ category }}"/>
+      <input type="hidden" name="subcategory" value="{{ subcategory }}"/>
+      <input type="hidden" name="q" value="{{ q }}"/>
+      {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+
+      {% if items %}
+      <table class="pl-tbl">
+        <thead>
+          <tr>
+            <th style="width:36px;"></th>
+            <th>品名</th>
+            <th>大类</th>
+            <th>小类</th>
+            <th>单位</th>
+            <th class="num">本店售价</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for it in items %}
+          <tr>
+            <td>
+              <input type="hidden" name="visible_item_id" value="{{ it['id'] }}"/>
+              <input type="checkbox" class="pl-item-box" name="item_id" value="{{ it['id'] }}" {% if it['checked'] %}checked{% endif %}/>
+            </td>
+            <td>
+              {{ it['name'] }}
+              {% for f in it['flags'] %}<span class="pl-flag">{{ f }}</span>{% endfor %}
+            </td>
+            <td class="mute">{{ it['category'] }}</td>
+            <td class="mute">{{ it['subcategory'] }}</td>
+            <td class="mute">{{ it['unit'] or '—' }}</td>
+            <td class="num">{{ it['price'] }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="pl-empty">当前筛选没有可挑选的品目</div>
+      {% endif %}
+
+      <div class="pl-section-title">套餐</div>
+      {% if packages %}
+      <table class="pl-tbl">
+        <thead>
+          <tr>
+            <th style="width:36px;"></th>
+            <th>套餐名称</th>
+            <th>类别</th>
+            <th>次数</th>
+            <th class="num">售价</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in packages %}
+          <tr>
+            <td>
+              <input type="hidden" name="visible_package_id" value="{{ p['id'] }}"/>
+              <input type="checkbox" class="pl-pkg-box" name="package_id" value="{{ p['id'] }}" {% if p['checked'] %}checked{% endif %}/>
+            </td>
+            <td>{{ p['name'] }}{% if p['zero'] %}<span class="pl-flag">0 元</span>{% endif %}</td>
+            <td class="mute">{{ p['category'] }}</td>
+            <td class="mute">{{ p['unit'] }}</td>
+            <td class="num">{{ p['price'] }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="pl-empty">本店暂无在售套餐</div>
+      {% endif %}
+
+      <div style="margin:20px 0 8px;">
+        <button type="submit" class="uk-btn primary sm">保存本页勾选</button>
+      </div>
+      <div class="pl-foot">保存时只改本页列出的项目。未出现在本页的已选项保持不变。</div>
+    </form>
+    <div class="pl-bulkbar" style="margin-top:12px;">
+      <form method="post" action="/admin/price-lists/{{ pl.id }}/bulk">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <input type="hidden" name="action" value="add"/>
+        <input type="hidden" name="scope" value="packages"/>
+        <input type="hidden" name="category" value="{{ category }}"/>
+        <input type="hidden" name="subcategory" value="{{ subcategory }}"/>
+        <input type="hidden" name="q" value="{{ q }}"/>
+        {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+        <button type="submit" class="uk-btn ghost sm">勾选全部套餐</button>
+      </form>
+      <form method="post" action="/admin/price-lists/{{ pl.id }}/bulk">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+        <input type="hidden" name="action" value="remove"/>
+        <input type="hidden" name="scope" value="packages"/>
+        <input type="hidden" name="category" value="{{ category }}"/>
+        <input type="hidden" name="subcategory" value="{{ subcategory }}"/>
+        <input type="hidden" name="q" value="{{ q }}"/>
+        {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+        <button type="submit" class="uk-btn ghost sm">取消全部套餐</button>
+      </form>
+    </div>
+  </div>
+
+  <aside class="pl-side">
+    <div class="pl-side-block">
+      <h3>按大类整组</h3>
+      {% if cat_rows %}
+        {% for c in cat_rows %}
+        <div class="pl-cat-row">
+          <div>
+            <a href="/admin/price-lists/{{ pl.id }}/pick?category={{ c['key'] }}{% if show_all %}&show_all=1{% endif %}">{{ c['label'] }}</a>
+            <span class="cnt">{{ c['selected'] }}/{{ c['total'] }}</span>
+          </div>
+          <div class="ops">
+            <form method="post" action="/admin/price-lists/{{ pl.id }}/bulk">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+              <input type="hidden" name="action" value="add"/>
+              <input type="hidden" name="bulk_category" value="{{ c['key'] }}"/>
+              {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+              <button type="submit" class="uk-btn-link">全选</button>
+            </form>
+            <form method="post" action="/admin/price-lists/{{ pl.id }}/bulk">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+              <input type="hidden" name="action" value="remove"/>
+              <input type="hidden" name="bulk_category" value="{{ c['key'] }}"/>
+              {% if show_all %}<input type="hidden" name="show_all" value="1"/>{% endif %}
+              <button type="submit" class="uk-btn-link">取消</button>
+            </form>
+          </div>
+        </div>
+        {% endfor %}
+      {% else %}
+        <div class="fine">当前没有可挑选的大类</div>
+      {% endif %}
+      <div class="fine" style="margin-top:12px;">默认不列出已下架、售价为 0、耗材和管控药品。需要时可打开上方开关。</div>
+    </div>
+  </aside>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var subs = {
+    {% for key, cat in categories.items() %}
+    "{{ key }}": [{% for sk, sl in cat['subs'].items() %}["{{ sk }}", "{{ sl }}"]{% if not loop.last %},{% endif %}{% endfor %}]{% if not loop.last %},{% endif %}
+    {% endfor %}
+  };
+  var catSel = document.getElementById("pl-category");
+  var subSel = document.getElementById("pl-subcategory");
+  if (catSel && subSel) {
+    catSel.onchange = function () {
+      var keep = "{{ subcategory }}";
+      var list = subs[catSel.value] || [];
+      subSel.innerHTML = "";
+      var all = document.createElement("option");
+      all.value = "";
+      all.appendChild(document.createTextNode("全部小类"));
+      subSel.appendChild(all);
+      for (var i = 0; i < list.length; i++) {
+        var opt = document.createElement("option");
+        opt.value = list[i][0];
+        opt.appendChild(document.createTextNode(list[i][1]));
+        if (list[i][0] === keep) opt.selected = true;
+        subSel.appendChild(opt);
+      }
+    };
+  }
+  function setBoxes(sel, on) {
+    var boxes = document.querySelectorAll(sel);
+    for (var i = 0; i < boxes.length; i++) boxes[i].checked = on;
+  }
+  var checkBtn = document.getElementById("pl-check-page");
+  var uncheckBtn = document.getElementById("pl-uncheck-page");
+  if (checkBtn) checkBtn.onclick = function () { setBoxes(".pl-item-box", true); };
+  if (uncheckBtn) uncheckBtn.onclick = function () { setBoxes(".pl-item-box", false); };
+})();
+</script>
+{% endblock %}
