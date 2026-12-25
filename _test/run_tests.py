@@ -119,6 +119,13 @@ def run_apply_units() -> int:
     )
     if agent.returncode != 0:
         return agent.returncode
+    print("[0/4] 每日汇报只读当日预约")
+    day_appts = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_day_appointments.py")],
+        cwd=ROOT,
+    )
+    if day_appts.returncode != 0:
+        return day_appts.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")

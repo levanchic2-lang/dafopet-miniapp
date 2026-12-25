@@ -159,6 +159,7 @@ from app.services.business_summary import (
     build_business_summary,
     require_reports_readonly_token,
 )
+from app.services.day_appointments import build_day_appointments
 from app.services.ai_review import apply_auto_status_from_ai, review_application_media
 from app.services.breeds import all_breeds as _all_breeds
 _BREEDS_ALL = _all_breeds()
@@ -31033,6 +31034,22 @@ def api_reports_business_summary(
             store=store,
             grain=grain,
         )
+    except SummaryQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(payload)
+
+
+@app.get("/api/reports/day-appointments")
+def api_reports_day_appointments(
+    db: Session = Depends(get_db),
+    date: str = Query(""),
+    store: str = Query("全部"),
+    x_reports_token: str = Header(default="", alias="X-Reports-Token"),
+):
+    """给每日汇报拉某一天的预约明细。只认 REPORTS_READONLY_TOKEN，不认后台登录态。"""
+    require_reports_readonly_token(x_reports_token)
+    try:
+        payload = build_day_appointments(db, date_text=date, store=store)
     except SummaryQueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return JSONResponse(payload)
