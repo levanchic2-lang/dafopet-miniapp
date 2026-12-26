@@ -30394,12 +30394,303 @@ def _parse_bj_dt_to_utc(s: str):
     return None
 
 
+_VISIT_AUTO_REF_TYPES = frozenset({
+    "prescription", "exam_order", "sales_order", "anesthesia", "hospitalization",
+})
+_SETTLED_INVOICE_STATUSES = ("paid", "partial", "refunded")
+
+
+def _invoice_line_key(ref_type, ref_id, description) -> tuple[str, int, str]:
+    try:
+        rid = int(ref_id or 0)
+    except (TypeError, ValueError):
+        rid = 0
+    ref = (ref_type or "").strip()
+    # 住院笼费描述含天数，改天数后仍视为同一占用行。
+    if ref == "hospitalization":
+        return (ref, rid, "")
+    return (ref, rid, (description or "").strip())
+
+
+def _invoice_paid_locked(db: Session, inv: "Invoice | None") -> bool:
+    """已结清、部分收款，或未付但已有成功收款流水的单据，同步时不得改明细。"""
+    if inv is None:
+        return True
+    status = (inv.payment_status or "").strip()
+    if status in _SETTLED_INVOICE_STATUSES:
+        return True
+    if status == "unpaid" and _invoice_paid_sum(db, inv.id) > 0:
+        return True
+    return False
+
+
+def _desired_line_pool(lines: list[dict]) -> dict:
+    from collections import defaultdict
+    pool: dict = defaultdict(list)
+    for line in lines:
+        pool[_invoice_line_key(line.get("ref_type"), line.get("ref_id"), line.get("description"))].append(line)
+    return pool
+
+
+def _consume_desired_line(pool: dict, ref_type, ref_id, description) -> dict | None:
+    bucket = pool.get(_invoice_line_key(ref_type, ref_id, description)) or []
+    if not bucket:
+        return None
+    return bucket.pop(0)
+
+
+def _consume_invoice_auto_lines(inv: "Invoice", pool: dict, auto_ref_types=None) -> None:
+    auto_ref_types = auto_ref_types or _VISIT_AUTO_REF_TYPES
+    for it in list(inv.items or []):
+        if (it.ref_type or "") not in auto_ref_types:
+            continue
+        _consume_desired_line(pool, it.ref_type, it.ref_id, it.description)
+
+
+def _recompute_invoice_totals(db: Session, inv: "Invoice") -> None:
+    items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).all()
+    subtotal = round(sum(float(it.subtotal or 0) for it in items), 2)
+    inv.subtotal = subtotal
+    inv.total_amount = round(subtotal - float(inv.discount_amount or 0), 2)
+    inv.updated_at = datetime.utcnow()
+
+
+def _pick_open_unpaid_invoice(db: Session, invoices: list) -> "Invoice | None":
+    """多张未付单时：优先无折扣、无收款的原单（id 较小），绝不改其他未付单明细。"""
+    open_unpaid = []
+    for inv in invoices:
+        if inv is None or (inv.payment_status or "") != "unpaid":
+            continue
+        if _invoice_paid_sum(db, inv.id) > 0:
+            continue
+        open_unpaid.append(inv)
+    if not open_unpaid:
+        return None
+    no_discount = [inv for inv in open_unpaid if float(inv.discount_amount or 0) <= 0.005]
+    pool = no_discount or open_unpaid
+    pool.sort(key=lambda row: row.id)
+    return pool[0]
+
+
+def _reconcile_unpaid_invoice_auto_lines(
+    db: Session, inv: "Invoice", pool: dict, auto_ref_types=None,
+) -> None:
+    """按明细行对齐未付单：已占用行留给原发票，失效行删除，金额按当前单据更新。"""
+    auto_ref_types = auto_ref_types or _VISIT_AUTO_REF_TYPES
+    items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).all()
+    for it in items:
+        if (it.ref_type or "") not in auto_ref_types:
+            continue
+        matched = _consume_desired_line(pool, it.ref_type, it.ref_id, it.description)
+        if matched is None:
+            db.delete(it)
+            continue
+        it.quantity = float(matched.get("quantity") or 0)
+        it.unit_price = float(matched.get("unit_price") or 0)
+        it.subtotal = float(matched.get("subtotal") or 0)
+        if matched.get("description"):
+            it.description = matched["description"]
+    db.flush()
+    _recompute_invoice_totals(db, inv)
+
+
+def _append_leftover_invoice_lines(db: Session, inv: "Invoice", pool: dict) -> None:
+    leftovers: list[dict] = []
+    for bucket in pool.values():
+        leftovers.extend(bucket)
+        bucket.clear()
+    for line in leftovers:
+        db.add(InvoiceItem(invoice_id=inv.id, **line))
+    db.flush()
+    _recompute_invoice_totals(db, inv)
+
+
+def _cleanup_empty_unpaid_invoices(db: Session, invoices: list) -> None:
+    seen: set[int] = set()
+    for inv in invoices:
+        if inv is None or inv.id in seen:
+            continue
+        seen.add(inv.id)
+        if (inv.payment_status or "") != "unpaid":
+            continue
+        if _invoice_paid_sum(db, inv.id) > 0:
+            continue
+        items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).all()
+        if not items:
+            db.expire(inv, ["items"])
+            db.delete(inv)
+    db.flush()
+
+
+def _collect_visit_invoice_line_items(db: Session, visit_id: int) -> list[dict]:
+    """收集病历当前应计费的全部明细行（不含已作废 / 草稿单据）。"""
+    line_items: list[dict] = []
+
+    prescs = db.query(Prescription).filter(
+        Prescription.visit_id == visit_id,
+        Prescription.status.notin_(("draft", "voided")),
+    ).all()
+    for p in prescs:
+        doc_lines: list[dict] = []
+        doc_sum = 0.0
+        for it in (p.items or []):
+            if not it.drug_name or (it.subtotal or 0) <= 0:
+                continue
+            doc_lines.append({
+                "ref_type": "prescription", "ref_id": p.id,
+                "description": f"[处方#{p.id}] {it.drug_name}",
+                "quantity": float(it.quantity_num or 0),
+                "unit_price": float(it.unit_price or 0),
+                "subtotal": float(it.subtotal or 0),
+            })
+            doc_sum += float(it.subtotal or 0)
+        pkg = float(getattr(p, "package_price", 0) or 0)
+        if pkg > 0 and doc_lines and abs(round(pkg - doc_sum, 2)) > 0.005:
+            diff = round(pkg - doc_sum, 2)
+            doc_lines.append({
+                "ref_type": "prescription", "ref_id": p.id,
+                "description": f"[处方#{p.id}] 打包议价调整（议价 ¥{pkg:.2f}）",
+                "quantity": 1.0, "unit_price": diff, "subtotal": diff,
+            })
+        line_items.extend(doc_lines)
+
+    exams = db.query(ExamOrder).filter(
+        ExamOrder.visit_id == visit_id,
+        ExamOrder.status != "voided",
+    ).all()
+    for eo in exams:
+        try:
+            eitems = json.loads(eo.items_json or "[]")
+        except Exception:
+            eitems = []
+        doc_lines = []
+        doc_sum = 0.0
+        for it in eitems:
+            name = (it.get("name") or "").strip()
+            if not name:
+                continue
+            qty = float(it.get("qty") or 1)
+            price = float(it.get("unit_price") or 0)
+            sub = round(qty * price, 2)
+            if sub <= 0:
+                continue
+            doc_lines.append({
+                "ref_type": "exam_order", "ref_id": eo.id,
+                "description": f"[检查#{eo.id}] {name}",
+                "quantity": qty, "unit_price": price, "subtotal": sub,
+            })
+            doc_sum += sub
+        pkg = float(getattr(eo, "package_price", 0) or 0)
+        if pkg > 0 and doc_lines and abs(round(pkg - doc_sum, 2)) > 0.005:
+            diff = round(pkg - doc_sum, 2)
+            doc_lines.append({
+                "ref_type": "exam_order", "ref_id": eo.id,
+                "description": f"[检查#{eo.id}] 打包议价调整（议价 ¥{pkg:.2f}）",
+                "quantity": 1.0, "unit_price": diff, "subtotal": diff,
+            })
+        line_items.extend(doc_lines)
+
+    sos = db.query(SalesOrder).filter(
+        SalesOrder.visit_id == visit_id,
+        SalesOrder.status.notin_(("cancelled", "voided")),
+    ).all()
+    for so in sos:
+        for it in (so.items or []):
+            if (it.subtotal or 0) <= 0:
+                continue
+            line_items.append({
+                "ref_type": "sales_order", "ref_id": so.id,
+                "description": f"[销售#{so.id}] {it.item_name}",
+                "quantity": float(it.quantity or 0),
+                "unit_price": float(it.unit_price or 0),
+                "subtotal": float(it.subtotal or 0),
+            })
+
+    anesthesia_orders = db.query(AnesthesiaOrder).filter(
+        AnesthesiaOrder.visit_id == visit_id,
+        AnesthesiaOrder.status != "voided",
+    ).all()
+    for order in anesthesia_orders:
+        for item in (order.items or []):
+            subtotal = round(float(item.subtotal or 0), 2)
+            if not item.drug_name or subtotal <= 0:
+                continue
+            quantity = float(item.total_qty or 0)
+            if quantity <= 0:
+                quantity = 1.0
+            line_items.append({
+                "ref_type": "anesthesia",
+                "ref_id": order.id,
+                "description": f"[麻醉#{order.id}] {item.drug_name}",
+                "quantity": quantity,
+                "unit_price": float(item.unit_price or 0),
+                "subtotal": subtotal,
+            })
+
+    hosps = db.query(Hospitalization).filter(
+        Hospitalization.visit_id == visit_id,
+        Hospitalization.status == "discharged",
+    ).all()
+    for h in hosps:
+        if (getattr(h, "billing_mode", "legacy") or "legacy") in ("weight", "simple"):
+            continue
+        days = _calc_hosp_days(h.admitted_at, h.discharged_at)
+        if days <= 0:
+            continue
+        rate = float(h.daily_rate_override or 0)
+        if rate <= 0 and h.cage_id:
+            _c = db.get(Cage, h.cage_id)
+            rate = float(_c.daily_rate if _c else 0)
+        sub = round(days * rate, 2)
+        if sub <= 0:
+            continue
+        cage_name = ""
+        if h.cage_id:
+            _c = db.get(Cage, h.cage_id)
+            cage_name = _c.code if _c else ""
+        line_items.append({
+            "ref_type": "hospitalization", "ref_id": h.id,
+            "description": f"[住院#{h.id}] 笼费 · {cage_name or '—'} × {days} 天",
+            "quantity": float(days),
+            "unit_price": rate,
+            "subtotal": sub,
+        })
+    return line_items
+
+
+def _sales_order_invoice_lines(order: "SalesOrder") -> list[dict]:
+    lines = []
+    for it in (order.items or []):
+        if (it.subtotal or 0) <= 0:
+            continue
+        lines.append({
+            "ref_type": "sales_order", "ref_id": order.id,
+            "description": f"[销售#{order.id}] {it.item_name}",
+            "quantity": float(it.quantity or 0),
+            "unit_price": float(it.unit_price or 0),
+            "subtotal": float(it.subtotal or 0),
+        })
+    return lines
+
+
+def _invoices_for_standalone_sales_order(db: Session, order_id: int) -> list:
+    rows = (
+        db.query(Invoice)
+        .join(InvoiceItem, InvoiceItem.invoice_id == Invoice.id)
+        .filter(
+            InvoiceItem.ref_type == "sales_order",
+            InvoiceItem.ref_id == order_id,
+            Invoice.visit_id.is_(None),
+        )
+        .distinct()
+        .all()
+    )
+    return rows
+
+
 def _sync_sales_order_invoice(db: Session, order_id: int, admin_name: str = "") -> "Invoice | None":
-    """独立销售单（无关联病例）自动生成 / 更新一张「未关联病例」的发票，让收银台能收到款。
-    - 已 paid / cancelled / refunded → 不动
-    - 已存在 unpaid → 替换明细 + 重算总额
-    - 无 → 新建 unpaid 发票
-    - 销售单本身被删 → 调用方传 0 表示清空对应发票（外部判断后调用 _delete_so_invoice）
+    """独立销售单（无关联病例）自动生成 / 更新未关联病例的发票，让收银台能收到款。
+    拆单后按明细行占用对齐：已拆走或已结算的行不会被重新塞回其他未付单。
     """
     order = db.get(SalesOrder, order_id)
     if not order:
@@ -30407,104 +30698,95 @@ def _sync_sales_order_invoice(db: Session, order_id: int, admin_name: str = "") 
     # 已关联病例的销售单不走这里，走 _sync_visit_invoice
     if order.visit_id:
         return None
-    if order.status == "cancelled":
+    if order.status in ("cancelled", "voided"):
         _delete_so_invoice(db, order_id)
         return None
 
-    # 找已有 invoice：通过 InvoiceItem.ref_type=sales_order + ref_id=order_id 反查
-    existing_item = (
-        db.query(InvoiceItem)
-        .join(Invoice, InvoiceItem.invoice_id == Invoice.id)
-        .filter(
-            InvoiceItem.ref_type == "sales_order",
-            InvoiceItem.ref_id == order_id,
-            Invoice.visit_id.is_(None),
-        )
-        .first()
-    )
-    inv = db.get(Invoice, existing_item.invoice_id) if existing_item else None
-
-    # 已结清 → 不能改
-    if inv and inv.payment_status in ("paid", "refunded", "cancelled"):
-        return inv
-
-    # 算明细
-    line_items = []
-    subtotal_sum = 0.0
-    for it in (order.items or []):
-        if (it.subtotal or 0) <= 0:
-            continue
-        line_items.append({
-            "ref_type": "sales_order", "ref_id": order_id,
-            "description": f"[销售#{order_id}] {it.item_name}",
-            "quantity": float(it.quantity or 0),
-            "unit_price": float(it.unit_price or 0),
-            "subtotal": float(it.subtotal or 0),
-        })
-        subtotal_sum += float(it.subtotal or 0)
-
+    invoices = _invoices_for_standalone_sales_order(db, order_id)
+    line_items = _sales_order_invoice_lines(order)
+    auto_types = frozenset({"sales_order"})
     if not line_items:
-        # 销售单变空 → 删旧发票
         _delete_so_invoice(db, order_id)
         return None
 
-    if inv is None:
-        from datetime import date as _date
-        inv = Invoice(
-            customer_id=order.customer_id,
-            visit_id=None,
-            pet_id=order.pet_id,
-            invoice_date=order.order_date or _date.today().isoformat(),
-            subtotal=round(subtotal_sum, 2),
-            discount_amount=0.0,
-            total_amount=round(subtotal_sum, 2),
-            payment_status="unpaid",
-            notes=f"销售单 #{order_id}",
-            store=_resolve_invoice_store(db, pet_id=order.pet_id, customer_id=order.customer_id),
-            created_by=admin_name or "system",
-        )
-        db.add(inv)
-        db.flush()
-        # 生成 invoice_no
-        try:
-            inv.invoice_no = _gen_invoice_no(db)
-        except Exception:
-            pass
-    else:
-        # 清旧明细
-        for old in list(inv.items):
-            db.delete(old)
-        db.flush()
-        inv.subtotal = round(subtotal_sum, 2)
-        inv.total_amount = round(subtotal_sum - (inv.discount_amount or 0), 2)
-        inv.updated_at = datetime.utcnow()
+    pool = _desired_line_pool(line_items)
+    locked = [inv for inv in invoices if _invoice_paid_locked(db, inv)]
+    for inv in locked:
+        _consume_invoice_auto_lines(inv, pool, auto_types)
 
-    for li in line_items:
-        db.add(InvoiceItem(invoice_id=inv.id, **li))
-    db.flush()
-    return inv
+    open_unpaid = [
+        inv for inv in invoices
+        if (inv.payment_status or "") == "unpaid" and not _invoice_paid_locked(db, inv)
+    ]
+    target = _pick_open_unpaid_invoice(db, open_unpaid)
+    for inv in sorted(open_unpaid, key=lambda row: (0 if target and row.id != target.id else 1, row.id)):
+        _reconcile_unpaid_invoice_auto_lines(db, inv, pool, auto_types)
+
+    leftovers = [line for bucket in pool.values() for line in bucket]
+    if leftovers:
+        if target is None:
+            from datetime import date as _date
+            subtotal_sum = round(sum(float(line["subtotal"] or 0) for line in leftovers), 2)
+            target = Invoice(
+                customer_id=order.customer_id,
+                visit_id=None,
+                pet_id=order.pet_id,
+                invoice_date=order.order_date or _date.today().isoformat(),
+                subtotal=subtotal_sum,
+                discount_amount=0.0,
+                total_amount=subtotal_sum,
+                payment_status="unpaid",
+                notes=f"销售单 #{order_id}",
+                store=_resolve_invoice_store(db, pet_id=order.pet_id, customer_id=order.customer_id),
+                created_by=admin_name or "system",
+            )
+            db.add(target)
+            db.flush()
+            try:
+                target.invoice_no = _gen_invoice_no(db)
+            except Exception:
+                pass
+            open_unpaid.append(target)
+        _append_leftover_invoice_lines(db, target, pool)
+    elif target is not None:
+        _recompute_invoice_totals(db, target)
+
+    _cleanup_empty_unpaid_invoices(db, open_unpaid)
+    if target is not None:
+        still = db.get(Invoice, target.id)
+        if still is not None:
+            return still
+    remaining = [
+        inv for inv in _invoices_for_standalone_sales_order(db, order_id)
+        if (inv.payment_status or "") == "unpaid"
+    ]
+    if remaining:
+        remaining.sort(key=lambda row: row.id)
+        return remaining[0]
+    locked_left = [inv for inv in locked if db.get(Invoice, inv.id) is not None]
+    return locked_left[0] if locked_left else None
 
 
 def _delete_so_invoice(db: Session, order_id: int) -> None:
-    """销售单删除 / 作废时同步删未付的独立发票（已付的保留作为档案）"""
-    item = (
-        db.query(InvoiceItem)
-        .join(Invoice, InvoiceItem.invoice_id == Invoice.id)
-        .filter(
+    """销售单删除 / 作废时同步清理未付独立发票中的对应明细（已付的保留作为档案）。"""
+    invoices = _invoices_for_standalone_sales_order(db, order_id)
+    touched = []
+    for inv in invoices:
+        if (inv.payment_status or "") != "unpaid" or _invoice_paid_sum(db, inv.id) > 0:
+            continue
+        rows = db.query(InvoiceItem).filter(
+            InvoiceItem.invoice_id == inv.id,
             InvoiceItem.ref_type == "sales_order",
             InvoiceItem.ref_id == order_id,
-            Invoice.visit_id.is_(None),
-        )
-        .first()
-    )
-    if not item:
-        return
-    inv = db.get(Invoice, item.invoice_id)
-    if not inv:
-        return
-    if inv.payment_status == "unpaid":
-        db.delete(inv)
+        ).all()
+        for row in rows:
+            db.delete(row)
+        touched.append(inv)
+    if touched:
         db.flush()
+        for inv in touched:
+            _recompute_invoice_totals(db, inv)
+        _cleanup_empty_unpaid_invoices(db, touched)
 
 
 def _delete_grooming_invoice(db: Session, rec: "GroomingOrder") -> None:
@@ -30541,6 +30823,7 @@ def _recompute_or_delete_unpaid_invoice(db: Session, inv: "Invoice | None") -> N
         return
     items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).all()
     if not items:
+        db.expire(inv, ["items"])
         db.delete(inv)
         db.flush()
         return
@@ -30709,76 +30992,139 @@ def _parse_money(v) -> float:
         return 0.0
 
 
+def _hospitalization_invoice_line(h: Hospitalization, days: float, rate: float, amount: float) -> dict:
+    days_text = f"{days:g}"
+    return {
+        "ref_type": "hospitalization",
+        "ref_id": h.id,
+        "description": f"[住院#{h.id}] {h.rate_label or '住院费'} × {days_text} 天",
+        "quantity": days,
+        "unit_price": rate,
+        "subtotal": amount,
+    }
+
+
+def _invoices_for_hospitalization(db: Session, h: Hospitalization) -> list:
+    rows = (
+        db.query(Invoice)
+        .join(InvoiceItem, InvoiceItem.invoice_id == Invoice.id)
+        .filter(
+            InvoiceItem.ref_type == "hospitalization",
+            InvoiceItem.ref_id == h.id,
+        )
+        .distinct()
+        .all()
+    )
+    if h.invoice_id:
+        linked = db.get(Invoice, h.invoice_id)
+        if linked is not None and all(inv.id != linked.id for inv in rows):
+            rows.append(linked)
+    return rows
+
+
 def _sync_hospitalization_invoice(db: Session, h: Hospitalization, admin_name: str = "") -> "Invoice | None":
-    """为轻量住院单建立独立收费单；不要求关联病例，也不混入病例收费单。"""
+    """为轻量住院单建立独立收费单；不要求关联病例，也不混入病例收费单。
+    拆单后只更新住院费那一行，不改其他未付单上的明细，也不把已拆走的住院费拉回。
+    """
     from datetime import date as _date
 
     days = float(h.billing_days or 0)
     rate = float(h.daily_rate_override or 0)
     amount = round(days * rate, 2)
-    inv = db.get(Invoice, h.invoice_id) if h.invoice_id else None
-    if inv and inv.payment_status not in ("unpaid",):
-        return inv
+    invoices = _invoices_for_hospitalization(db, h)
+    auto_types = frozenset({"hospitalization"})
+
+    locked = [inv for inv in invoices if _invoice_paid_locked(db, inv)]
+    if locked and amount > 0:
+        return locked[0]
+
+    open_unpaid = [
+        inv for inv in invoices
+        if (inv.payment_status or "") == "unpaid" and not _invoice_paid_locked(db, inv)
+    ]
 
     if amount <= 0:
-        if inv:
-            for old in list(inv.items):
-                db.delete(old)
+        for inv in open_unpaid:
+            rows = db.query(InvoiceItem).filter(
+                InvoiceItem.invoice_id == inv.id,
+                InvoiceItem.ref_type == "hospitalization",
+                InvoiceItem.ref_id == h.id,
+            ).all()
+            for row in rows:
+                db.delete(row)
             db.flush()
             _recompute_or_delete_unpaid_invoice(db, inv)
+        if h.invoice_id and db.get(Invoice, h.invoice_id) is None:
             h.invoice_id = None
         return None
 
-    if inv is None:
-        inv = Invoice(
-            invoice_no=_gen_invoice_no(db),
-            customer_id=h.customer_id,
-            pet_id=h.pet_id,
-            visit_id=None,
-            invoice_date=_date.today().isoformat(),
-            subtotal=amount,
-            total_amount=amount,
-            payment_status="unpaid",
-            is_insurance_service=bool(h.is_insurance_service),
-            store=h.store or "",
-            notes=f"住院单 #{h.id}",
-            created_by=admin_name or "auto",
+    line = _hospitalization_invoice_line(h, days, rate, amount)
+    pool = _desired_line_pool([line])
+    target = _pick_open_unpaid_invoice(db, open_unpaid)
+    holders = []
+    for inv in open_unpaid:
+        has_line = any(
+            (it.ref_type or "") == "hospitalization" and int(it.ref_id or 0) == int(h.id)
+            for it in (inv.items or [])
         )
-        db.add(inv)
-        db.flush()
-        h.invoice_id = inv.id
-    else:
-        for old in list(inv.items):
-            db.delete(old)
-        db.flush()
-        inv.customer_id = h.customer_id
-        inv.pet_id = h.pet_id
-        inv.store = h.store or inv.store
-        inv.subtotal = amount
-        inv.total_amount = max(0.0, round(amount - float(inv.discount_amount or 0), 2))
-        inv.updated_at = datetime.utcnow()
+        if has_line:
+            holders.append(inv)
+    # 住院费已在某张未付拆出单上时，只更新那一行，不拉回原单。
+    reconcile_targets = holders or ([target] if target is not None else [])
+    for inv in sorted(reconcile_targets, key=lambda row: (0 if target and row.id != target.id else 1, row.id)):
+        _reconcile_unpaid_invoice_auto_lines(db, inv, pool, auto_types)
 
-    days_text = f"{days:g}"
-    db.add(InvoiceItem(
-        invoice_id=inv.id,
-        ref_type="hospitalization",
-        ref_id=h.id,
-        description=f"[住院#{h.id}] {h.rate_label or '住院费'} × {days_text} 天",
-        quantity=days,
-        unit_price=rate,
-        subtotal=amount,
-    ))
-    return inv
+    leftovers = [row for bucket in pool.values() for row in bucket]
+    if leftovers:
+        inv = target
+        if inv is None:
+            inv = Invoice(
+                invoice_no=_gen_invoice_no(db),
+                customer_id=h.customer_id,
+                pet_id=h.pet_id,
+                visit_id=None,
+                invoice_date=_date.today().isoformat(),
+                subtotal=amount,
+                total_amount=amount,
+                payment_status="unpaid",
+                is_insurance_service=bool(h.is_insurance_service),
+                store=h.store or "",
+                notes=f"住院单 #{h.id}",
+                created_by=admin_name or "auto",
+            )
+            db.add(inv)
+            db.flush()
+            h.invoice_id = inv.id
+            open_unpaid.append(inv)
+        else:
+            inv.customer_id = h.customer_id
+            inv.pet_id = h.pet_id
+            inv.store = h.store or inv.store
+            if not h.invoice_id:
+                h.invoice_id = inv.id
+        _append_leftover_invoice_lines(db, inv, pool)
+        _cleanup_empty_unpaid_invoices(db, open_unpaid)
+        return db.get(Invoice, inv.id)
+
+    _cleanup_empty_unpaid_invoices(db, open_unpaid)
+    if holders:
+        kept = db.get(Invoice, holders[0].id)
+        if kept is not None:
+            return kept
+    if target is not None:
+        return db.get(Invoice, target.id)
+    return None
 
 
 def _sync_visit_invoice(db: Session, visit_id: int, admin_name: str = "") -> "Invoice | None":
-    """把就诊产生的处方 / 检查单 / 销售单 / 麻醉单自动同步到一张「待收款」收费单。
+    """把就诊产生的处方 / 检查单 / 销售单 / 麻醉单同步到待收款收费单。
 
     规则：
-    - 已 paid / cancelled / refunded 的发票不动（已结清不能改）
-    - 已存在 unpaid 的发票 → 替换其所有明细
-    - 无 → 创建新 unpaid 发票
-    - 若没有任何明细 → 不创建（但已存在的 unpaid 发票若变空，会被清空明细但保留单据，方便后续追加）
+    - 已 paid / partial / refunded，或未付但已有收款流水的发票不改明细
+    - 同一病历多张 unpaid 时，已拆到其他未付单的明细行视为已占用，绝不拉回
+    - 按 (ref_type, ref_id, description) 多集扣减，部分拆单不会误删原单剩余行
+    - 新开项目写入优先无折扣的未付原单；手工明细予以保留
+    - 无任何应计费明细时，清理空的未付自动单
     """
     if not visit_id:
         return None
@@ -30787,228 +31133,93 @@ def _sync_visit_invoice(db: Session, visit_id: int, admin_name: str = "") -> "In
         return None
     from datetime import date as _date
 
-    # ── 关键：先收集已结清 (paid / refunded / partial) 发票里覆盖的 (ref_type, ref_id) ──
-    # 这些条目已经走过收款链路，不能再次进新发票，否则同一笔处方/检查会被重复计费。
-    settled_refs: set[tuple[str, int]] = set()
-    settled_invs = db.query(Invoice).filter(
+    line_items = _collect_visit_invoice_line_items(db, visit_id)
+    invoices = db.query(Invoice).filter(
         Invoice.visit_id == visit_id,
-        Invoice.payment_status.in_(("paid", "partial", "refunded")),
+        Invoice.payment_status != "cancelled",
     ).all()
-    for s_inv in settled_invs:
-        for s_it in (s_inv.items or []):
-            if s_it.ref_type and s_it.ref_id:
-                settled_refs.add((s_it.ref_type, int(s_it.ref_id)))
 
-    line_items: list[dict] = []
-    subtotal_sum = 0.0
+    pool = _desired_line_pool(line_items)
+    locked = [inv for inv in invoices if _invoice_paid_locked(db, inv)]
+    for inv in locked:
+        _consume_invoice_auto_lines(inv, pool)
 
-    # ── 1) 处方 ──
-    prescs = db.query(Prescription).filter(
-        Prescription.visit_id == visit_id,
-        Prescription.status != "draft",
-    ).all()
-    for p in prescs:
-        if ("prescription", p.id) in settled_refs:
-            continue  # 整张处方已在已结清发票里，跳过
-        doc_lines: list[dict] = []
-        doc_sum = 0.0
-        for it in (p.items or []):
-            if not it.drug_name or (it.subtotal or 0) <= 0:
-                continue
-            doc_lines.append({
-                "ref_type": "prescription", "ref_id": p.id,
-                "description": f"[处方#{p.id}] {it.drug_name}",
-                "quantity": float(it.quantity_num or 0),
-                "unit_price": float(it.unit_price or 0),
-                "subtotal": float(it.subtotal or 0),
-            })
-            doc_sum += float(it.subtotal or 0)
-        # 打包价（整单议价）：保留明细 + 加一行差额，使本处方合计 = 打包价
-        pkg = float(getattr(p, "package_price", 0) or 0)
-        if pkg > 0 and doc_lines and abs(round(pkg - doc_sum, 2)) > 0.005:
-            diff = round(pkg - doc_sum, 2)
-            doc_lines.append({
-                "ref_type": "prescription", "ref_id": p.id,
-                "description": f"[处方#{p.id}] 打包议价调整（议价 ¥{pkg:.2f}）",
-                "quantity": 1.0, "unit_price": diff, "subtotal": diff,
-            })
-            doc_sum = round(pkg, 2)
-        line_items.extend(doc_lines)
-        subtotal_sum += doc_sum
-
-    # ── 2) 检查单 ──
-    exams = db.query(ExamOrder).filter(
-        ExamOrder.visit_id == visit_id,
-        ExamOrder.status != "voided",
-    ).all()
-    for eo in exams:
-        if ("exam_order", eo.id) in settled_refs:
-            continue  # 已结清，跳过
-        try:
-            eitems = json.loads(eo.items_json or "[]")
-        except Exception:
-            eitems = []
-        doc_lines = []
-        doc_sum = 0.0
-        for it in eitems:
-            name = (it.get("name") or "").strip()
-            if not name:
-                continue
-            qty = float(it.get("qty") or 1)
-            price = float(it.get("unit_price") or 0)
-            sub = round(qty * price, 2)
-            if sub <= 0:
-                continue
-            doc_lines.append({
-                "ref_type": "exam_order", "ref_id": eo.id,
-                "description": f"[检查#{eo.id}] {name}",
-                "quantity": qty, "unit_price": price, "subtotal": sub,
-            })
-            doc_sum += sub
-        pkg = float(getattr(eo, "package_price", 0) or 0)
-        if pkg > 0 and doc_lines and abs(round(pkg - doc_sum, 2)) > 0.005:
-            diff = round(pkg - doc_sum, 2)
-            doc_lines.append({
-                "ref_type": "exam_order", "ref_id": eo.id,
-                "description": f"[检查#{eo.id}] 打包议价调整（议价 ¥{pkg:.2f}）",
-                "quantity": 1.0, "unit_price": diff, "subtotal": diff,
-            })
-            doc_sum = round(pkg, 2)
-        line_items.extend(doc_lines)
-        subtotal_sum += doc_sum
-
-    # ── 3) 销售单 ──
-    sos = db.query(SalesOrder).filter(
-        SalesOrder.visit_id == visit_id,
-        SalesOrder.status != "cancelled",
-    ).all()
-    for so in sos:
-        if ("sales_order", so.id) in settled_refs:
-            continue
-        for it in (so.items or []):
-            if (it.subtotal or 0) <= 0:
-                continue
-            line_items.append({
-                "ref_type": "sales_order", "ref_id": so.id,
-                "description": f"[销售#{so.id}] {it.item_name}",
-                "quantity": float(it.quantity or 0),
-                "unit_price": float(it.unit_price or 0),
-                "subtotal": float(it.subtotal or 0),
-            })
-            subtotal_sum += float(it.subtotal or 0)
-
-    # ── 4) 麻醉单（只负责收费；实际用药库存由麻醉监护记录扣减） ──
-    anesthesia_orders = db.query(AnesthesiaOrder).filter(
-        AnesthesiaOrder.visit_id == visit_id,
-        AnesthesiaOrder.status != "voided",
-    ).all()
-    for order in anesthesia_orders:
-        if ("anesthesia", order.id) in settled_refs:
-            continue
-        for item in (order.items or []):
-            subtotal = round(float(item.subtotal or 0), 2)
-            if not item.drug_name or subtotal <= 0:
-                continue
-            quantity = float(item.total_qty or 0)
-            if quantity <= 0:
-                quantity = 1.0
-            line_items.append({
-                "ref_type": "anesthesia",
-                "ref_id": order.id,
-                "description": f"[麻醉#{order.id}] {item.drug_name}",
-                "quantity": quantity,
-                "unit_price": float(item.unit_price or 0),
-                "subtotal": subtotal,
-            })
-            subtotal_sum += subtotal
-
-    # ── 5) 住院笼费（仅 discharged 计） ──
-    hosps = db.query(Hospitalization).filter(
-        Hospitalization.visit_id == visit_id,
-        Hospitalization.status == "discharged",
-    ).all()
-    for h in hosps:
-        # 新版住院收费单拥有独立收费单，避免再次混入病例收费单。
-        if (getattr(h, "billing_mode", "legacy") or "legacy") in ("weight", "simple"):
-            continue
-        if ("hospitalization", h.id) in settled_refs:
-            continue
-        days = _calc_hosp_days(h.admitted_at, h.discharged_at)
-        if days <= 0:
-            continue
-        rate = float(h.daily_rate_override or 0)
-        if rate <= 0 and h.cage_id:
-            _c = db.get(Cage, h.cage_id)
-            rate = float(_c.daily_rate if _c else 0)
-        sub = round(days * rate, 2)
-        if sub <= 0:
-            continue
-        cage_name = ""
-        if h.cage_id:
-            _c = db.get(Cage, h.cage_id)
-            cage_name = _c.code if _c else ""
-        line_items.append({
-            "ref_type": "hospitalization", "ref_id": h.id,
-            "description": f"[住院#{h.id}] 笼费 · {cage_name or '—'} × {days} 天",
-            "quantity": float(days),
-            "unit_price": rate,
-            "subtotal": sub,
-        })
-        subtotal_sum += sub
-
-    subtotal_sum = round(subtotal_sum, 2)
-
-    # 查找现有未支付发票
-    inv = db.query(Invoice).filter(
-        Invoice.visit_id == visit_id,
-        Invoice.payment_status == "unpaid",
-    ).first()
+    open_unpaid = [
+        inv for inv in invoices
+        if (inv.payment_status or "") == "unpaid" and not _invoice_paid_locked(db, inv)
+    ]
+    target = _pick_open_unpaid_invoice(db, open_unpaid)
 
     if not line_items:
-        # 没有明细：若已有 unpaid 发票就清空并删除空单，避免客户档案残留未付款。
-        if inv:
-            for old in list(inv.items):
-                db.delete(old)
+        for inv in open_unpaid:
+            auto_rows = [
+                it for it in list(inv.items or [])
+                if (it.ref_type or "") in _VISIT_AUTO_REF_TYPES
+            ]
+            for it in auto_rows:
+                db.delete(it)
             db.flush()
-            _recompute_or_delete_unpaid_invoice(db, inv)
+            remaining = db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).all()
+            if remaining:
+                _recompute_invoice_totals(db, inv)
+            else:
+                _recompute_or_delete_unpaid_invoice(db, inv)
         return None
 
-    _resolved_store = _resolve_invoice_store(db, visit_id=visit_id, pet_id=visit.pet_id, customer_id=visit.customer_id)
-    if inv is None:
-        inv = Invoice(
-            invoice_no=_gen_invoice_no(db),
-            visit_id=visit_id,
-            customer_id=visit.customer_id,
-            pet_id=visit.pet_id,
-            invoice_date=_date.today().isoformat(),
-            payment_status="unpaid",
-            subtotal=subtotal_sum,
-            total_amount=subtotal_sum,
-            store=_resolved_store,
-            created_by=admin_name or "auto",
-        )
-        db.add(inv)
-        db.flush()
-    else:
-        # 替换明细：先删旧明细 flush 后再插入新明细，避免冲突
-        for old in list(inv.items):
-            db.delete(old)
-        db.flush()
-        inv.subtotal = subtotal_sum
-        inv.total_amount = round(subtotal_sum - (inv.discount_amount or 0), 2)
-        inv.updated_at = datetime.utcnow()
-        if not (inv.store or "") and _resolved_store:
-            inv.store = _resolved_store
-        # 顺便同步客户/宠物（visit 可能换过宠物或主人）
+    # 先对齐拆出单，再对齐目标单，避免重复行被原单抢走。
+    for inv in sorted(open_unpaid, key=lambda row: (0 if target and row.id != target.id else 1, row.id)):
+        _reconcile_unpaid_invoice_auto_lines(db, inv, pool)
         if visit.customer_id:
             inv.customer_id = visit.customer_id
         if visit.pet_id:
             inv.pet_id = visit.pet_id
 
-    for li in line_items:
-        db.add(InvoiceItem(invoice_id=inv.id, **li))
+    leftovers = [line for bucket in pool.values() for line in bucket]
+    _resolved_store = _resolve_invoice_store(
+        db, visit_id=visit_id, pet_id=visit.pet_id, customer_id=visit.customer_id,
+    )
+    if leftovers:
+        if target is None:
+            leftover_sum = round(sum(float(line.get("subtotal") or 0) for line in leftovers), 2)
+            target = Invoice(
+                invoice_no=_gen_invoice_no(db),
+                visit_id=visit_id,
+                customer_id=visit.customer_id,
+                pet_id=visit.pet_id,
+                invoice_date=_date.today().isoformat(),
+                payment_status="unpaid",
+                subtotal=leftover_sum,
+                total_amount=leftover_sum,
+                store=_resolved_store,
+                created_by=admin_name or "auto",
+            )
+            db.add(target)
+            db.flush()
+            open_unpaid.append(target)
+        else:
+            if not (target.store or "") and _resolved_store:
+                target.store = _resolved_store
+            if visit.customer_id:
+                target.customer_id = visit.customer_id
+            if visit.pet_id:
+                target.pet_id = visit.pet_id
+        _append_leftover_invoice_lines(db, target, pool)
+    elif target is not None:
+        if not (target.store or "") and _resolved_store:
+            target.store = _resolved_store
+        _recompute_invoice_totals(db, target)
 
-    return inv
+    _cleanup_empty_unpaid_invoices(db, open_unpaid)
+
+    if target is not None:
+        kept = db.get(Invoice, target.id)
+        if kept is not None:
+            return kept
+    remaining_unpaid = db.query(Invoice).filter(
+        Invoice.visit_id == visit_id,
+        Invoice.payment_status == "unpaid",
+    ).order_by(Invoice.id.asc()).all()
+    return remaining_unpaid[0] if remaining_unpaid else None
 
 
 # ---------------------------------------------------------------------------
@@ -33310,7 +33521,14 @@ def _invoice_recompute_status(db: Session, inv: Invoice) -> None:
     """根据 Payments 合计自动调整 invoice 状态。"""
     paid = _invoice_paid_sum(db, inv.id)
     total = float(inv.total_amount or 0)
-    if paid >= total - 1e-6 and total > 0:
+    discount = float(inv.discount_amount or 0)
+    subtotal = float(inv.subtotal or 0)
+    zero_settled = total <= 1e-6 and (
+        inv.payment_status == "paid"
+        or (discount > 0 and subtotal > 0)
+        or paid > 1e-6
+    )
+    if zero_settled or (paid >= total - 1e-6 and total > 0):
         inv.payment_status = "paid"
         if not inv.paid_at:
             inv.paid_at = datetime.utcnow()
@@ -33323,6 +33541,8 @@ def _invoice_recompute_status(db: Session, inv: Invoice) -> None:
         methods = [p.method for p in success_payments]
         if methods:
             inv.payment_method = Counter(methods).most_common(1)[0][0]
+        elif zero_settled and not inv.payment_method:
+            inv.payment_method = "free"
         payment_stores = {
             (p.store or "").strip()
             for p in success_payments
@@ -36097,7 +36317,7 @@ async def admin_exam_order_edit(order_id: int, request: Request, db: Session = D
     # 4) 同步收费单
     if order.visit_id:
         try:
-            _delete_unpaid_invoice_refs(db, "exam_order", order_id)
+            # 按明细行对齐，保留拆单后仍留在其他未付单上的检查行。
             _sync_visit_invoice(db, order.visit_id, operator)
             db.commit()
         except Exception:
