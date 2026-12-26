@@ -126,6 +126,13 @@ def run_apply_units() -> int:
     )
     if day_appts.returncode != 0:
         return day_appts.returncode
+    print("[0/4] 收费单拆单后同步不重复挂账")
+    split_sync = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_invoice_split_sync.py")],
+        cwd=ROOT,
+    )
+    if split_sync.returncode != 0:
+        return split_sync.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")
