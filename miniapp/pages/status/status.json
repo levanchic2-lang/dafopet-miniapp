@@ -1,4 +1,5 @@
 {
-  "navigationBarTitleText": "申请状态"
+  "navigationBarTitleText": "申请状态",
+  "enablePullDownRefresh": true,
+  "backgroundTextStyle": "dark"
 }
-

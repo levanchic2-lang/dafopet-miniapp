@@ -1,0 +1,171 @@
+<view class="page">
+  <view wx:if="{{loading}}" class="sub">正在加载详情…</view>
+  <view wx:elif="{{loadError}}" class="error">{{loadError}}</view>
+
+  <view wx:elif="{{info && view}}">
+    <view class="head">
+      <view class="cat-name">{{catTitle}}</view>
+      <view class="head-meta">
+        <text class="tag">#{{info.id}}</text>
+        <text class="tag">{{view.status_zh}}</text>
+      </view>
+      <view class="sub">性别 {{genderZh}}　年龄 {{info.age_estimate || '未填'}}　门店 {{info.clinic_store || '未选'}}</view>
+    </view>
+
+    <view class="section">
+      <view class="section-title">进度</view>
+      <view class="sub">{{view.status_desc}}</view>
+      <view class="timeline-panel">
+        <view
+          wx:for="{{view.timeline_steps}}"
+          wx:key="key"
+          wx:for-item="step"
+          class="timeline-item"
+        >
+          <view class="timeline-rail">
+            <view class="timeline-dot {{step.state}}"></view>
+            <view wx:if="{{!step.is_last}}" class="timeline-line {{step.line_state}}"></view>
+          </view>
+          <view class="timeline-body">
+            <view class="timeline-head">
+              <view class="timeline-label {{step.state}}">{{step.label}}</view>
+              <text wx:if="{{step.tag}}" class="timeline-chip {{step.state}}">{{step.tag}}</text>
+            </view>
+            <view wx:if="{{step.meta}}" class="timeline-meta">{{step.meta}}</view>
+          </view>
+        </view>
+      </view>
+
+      <view class="next-card">
+        <view class="next-k">下一步</view>
+        <view class="next-v">{{view.next_action}}</view>
+      </view>
+
+      <view wx:if="{{view.idle_notice}}" class="idle-note">{{view.idle_notice}}</view>
+      <view wx:if="{{view.quarantine_notice}}" class="quarantine-note">{{view.quarantine_notice}}</view>
+
+      <view wx:if="{{view.can_book}}" class="action-block">
+        <button class="btn" bindtap="goBookTNR">去预约</button>
+      </view>
+      <view wx:if="{{view.can_restart}}" class="action-block">
+        <button class="btn" bindtap="goRestart">重新申请</button>
+      </view>
+      <view wx:if="{{view.terminated}}" class="reason-card">
+        <view class="next-k">原因</view>
+        <view class="next-v">{{view.reason_text}}</view>
+      </view>
+      <view wx:if="{{view.status === 'rejected' || view.status === 'cancelled'}}" class="action-block">
+        <navigator url="/pages/index/index" open-type="navigate">
+          <button class="btn secondary">重新申请</button>
+        </navigator>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-title">流浪状况</view>
+      <view class="body-text">{{info.health_note || '未填写'}}</view>
+      <view class="kv">
+        <view class="k">发现地点</view><view class="v">{{info.address || info.location_address || '未填'}}</view>
+        <view class="k" wx:if="{{info.location_address && info.location_address !== info.address}}">定位地址</view>
+        <view class="v" wx:if="{{info.location_address && info.location_address !== info.address}}">{{info.location_address}}</view>
+        <view class="k" wx:if="{{info.post_surgery_plan}}">术后安排</view>
+        <view class="v" wx:if="{{info.post_surgery_plan}}">{{info.post_surgery_plan}}</view>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-title">关键信息</view>
+      <view class="kv">
+        <view class="k">门店</view><view class="v">{{info.clinic_store || '未选'}}</view>
+        <view class="k">联系电话</view><view class="v">{{info.phone_masked || '—'}}</view>
+        <view class="k">更新时间</view><view class="v">{{info.updated_at || info.created_at || '—'}}</view>
+        <view class="k" wx:if="{{info.appointment_at}}">预约时间</view>
+        <view class="v" wx:if="{{info.appointment_at}}">{{info.appointment_at}}</view>
+        <view class="k" wx:if="{{!view.terminated && view.reason_text}}">备注</view>
+        <view class="v" wx:if="{{!view.terminated && view.reason_text}}">{{view.reason_text}}</view>
+      </view>
+      <view wx:if="{{view.contact && (view.contact.phone || view.contact.landline || view.contact.address)}}" class="section-title contact-title">门店联系方式</view>
+      <view class="kv" wx:if="{{view.contact && (view.contact.phone || view.contact.landline || view.contact.address)}}">
+        <view class="k" wx:if="{{view.contact.phone}}">电话</view>
+        <view class="v" wx:if="{{view.contact.phone}}"><text selectable="{{true}}">{{view.contact.phone}}</text></view>
+        <view class="k" wx:if="{{view.contact.landline}}">座机</view>
+        <view class="v" wx:if="{{view.contact.landline}}"><text selectable="{{true}}">{{view.contact.landline}}</text></view>
+        <view class="k" wx:if="{{view.contact.address}}">地址</view>
+        <view class="v" wx:if="{{view.contact.address}}"><text selectable="{{true}}">{{view.contact.address}}</text></view>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-title">猫咪照片</view>
+      <view wx:if="{{!hasAnyPhoto}}" class="sub">这只猫暂时没有可展示的照片。早期申请可能尚未上传图片。</view>
+
+      <view wx:if="{{applicationImages.length}}" class="photo-block">
+        <view class="photo-label">申请照</view>
+        <view class="photo-grid">
+          <image
+            wx:for="{{applicationImages}}"
+            wx:key="id"
+            wx:for-item="photo"
+            wx:for-index="pidx"
+            class="photo"
+            src="{{photo.thumb_url}}"
+            mode="aspectFill"
+            lazy-load="{{true}}"
+            data-group="application"
+            data-index="{{pidx}}"
+            bindtap="previewPhoto"
+          />
+        </view>
+      </view>
+
+      <view wx:if="{{beforeImages.length}}" class="photo-block">
+        <view class="photo-label">术前照</view>
+        <view class="photo-grid">
+          <image
+            wx:for="{{beforeImages}}"
+            wx:key="id"
+            wx:for-item="photo"
+            wx:for-index="pidx"
+            class="photo"
+            src="{{photo.thumb_url}}"
+            mode="aspectFill"
+            lazy-load="{{true}}"
+            data-group="before"
+            data-index="{{pidx}}"
+            bindtap="previewPhoto"
+          />
+        </view>
+      </view>
+
+      <view wx:if="{{afterImages.length}}" class="photo-block">
+        <view class="photo-label">术后照</view>
+        <view class="photo-grid">
+          <image
+            wx:for="{{afterImages}}"
+            wx:key="id"
+            wx:for-item="photo"
+            wx:for-index="pidx"
+            class="photo"
+            src="{{photo.thumb_url}}"
+            mode="aspectFill"
+            lazy-load="{{true}}"
+            data-group="after"
+            data-index="{{pidx}}"
+            bindtap="previewPhoto"
+          />
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-title">通知记录</view>
+      <view wx:if="{{!view.notifications || !view.notifications.length}}" class="sub">暂无通知记录</view>
+      <view
+        wx:for="{{view.notifications}}"
+        wx:key="created_at"
+        wx:for-item="notif"
+        class="sub"
+      >{{notif.created_at}} · {{notif.channel_zh}} · {{notif.success_zh}}</view>
+    </view>
+  </view>
+</view>

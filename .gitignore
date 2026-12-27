@@ -5,6 +5,7 @@ __pycache__/
 venv/
 data/
 uploads/
+uploads_private_thumbs/
 backups/
 OPC素材库/
 

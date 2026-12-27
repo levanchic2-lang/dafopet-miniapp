@@ -133,6 +133,13 @@ def run_apply_units() -> int:
     )
     if split_sync.returncode != 0:
         return split_sync.returncode
+    print("[0/4] 我的订单列表分页详情与照片权限")
+    my_apps = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_my_applications_list_detail.py")],
+        cwd=ROOT,
+    )
+    if my_apps.returncode != 0:
+        return my_apps.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")

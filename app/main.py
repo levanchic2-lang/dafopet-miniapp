@@ -174,6 +174,22 @@ from app.services.inpatient_medication_schedule import (
     medication_schedule_label,
     parse_schedule_times,
 )
+from app.services.my_applications import (
+    DEFAULT_PAGE_SIZE,
+    LEGACY_PAGE_SIZE,
+    count_status_groups,
+    ensure_thumbnail,
+    is_display_image,
+    list_owner_applications,
+    media_content_type,
+    parse_page,
+    parse_page_size,
+    payload_wants_paging,
+    resolve_media_path,
+    serialize_detail_extras,
+    serialize_list_item,
+    verify_media_token,
+)
 from app.services.wechat_miniapp import (
     push_application_result, push_pending_manual_notice,
     push_preventive_reminder, push_rejection_notice, push_surgery_done,
@@ -2983,23 +2999,27 @@ async def api_app_status(
 ):
     row = (
         db.query(Application)
-        .options(selectinload(Application.notifications))
+        .options(selectinload(Application.notifications), selectinload(Application.media))
         .filter(Application.id == app_id)
         .first()
     )
     if not row:
         raise HTTPException(404, "not found")
+    owner_openid = ""
     if not _lookup_privileged(request, db):
         if (code or "").strip():
             openid = _wechat_openid_from_code(code)
             if not _application_visible_to_openid(db, row, openid):
                 raise HTTPException(403, "只能查看已绑定到当前微信的申请")
+            owner_openid = openid
         elif legacy_miniapp_compat():
             # 临时：已发布旧版按申请编号直接查看进度，不带登录码。
             # 新版小程序发布后关闭 LEGACY_MINIAPP_COMPAT。
             pass
         else:
             _legacy_update_required("请更新小程序后查看申请进度。")
+    else:
+        owner_openid = (row.wechat_openid or "").strip()
 
     from app.services.tnr_quarantine import public_flags, touch_rows
     touch_rows(db, [row])
@@ -3027,11 +3047,30 @@ async def api_app_status(
         "age_estimate": row.age_estimate or "",
         "health_note": row.health_note or "",
         "address": row.address or "",
+        "location_address": row.location_address or "",
+        "post_surgery_plan": row.post_surgery_plan or "",
         "note": notes,
         "reject_reason": notes,
         "created_at": (row.created_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if row.created_at else "",
         "updated_at": (row.updated_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if row.updated_at else "",
         **public_flags(row),
+        **(
+            serialize_detail_extras(
+                row,
+                base_url=str(request.base_url).rstrip("/"),
+                secret=_SESSION_SECRET,
+                openid=owner_openid,
+            )
+            if owner_openid
+            else {
+                "application_images": [],
+                "surgery_before_images": [],
+                "surgery_after_images": [],
+                "cover_thumb_url": None,
+                "cover_url": None,
+                "month_key": "",
+            }
+        ),
         "notifications": [
             {
                 "channel": n.channel,
@@ -12499,47 +12538,50 @@ async def api_wechat_my_apps(
     else:
         raise HTTPException(401, "请先完成微信登录")
 
-    def mask_phone(s: str) -> str:
-        t = (s or "").strip()
-        if len(t) < 7:
-            return t
-        return t[:3] + "****" + t[-4:]
+    wants_paging = payload_wants_paging(payload)
+    page = parse_page((payload or {}).get("page"), 1)
+    page_size = parse_page_size(
+        (payload or {}).get("page_size"),
+        DEFAULT_PAGE_SIZE if wants_paging else LEGACY_PAGE_SIZE,
+    )
+    keyword = str((payload or {}).get("q") or (payload or {}).get("keyword") or "").strip()
+    status_group = str((payload or {}).get("status_group") or "all").strip() or "all"
+    if status_group not in {"all", "in_progress", "completed"}:
+        status_group = "all"
 
-    rows = (
-        db.query(Application)
-        .filter(Application.wechat_openid == openid)
-        .order_by(Application.created_at.desc())
-        .limit(50)
-        .all()
+    rows, total = list_owner_applications(
+        db,
+        openid,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        status_group=status_group,
     )
     from app.services.tnr_quarantine import public_flags, touch_rows
     touch_rows(db, rows)
-    items = []
-    for row in rows:
-        notes = (row.reject_reason or "").strip()
-        if len(notes) > 80:
-            notes = notes[:80] + "…"
-        hn = (row.health_note or "").strip()
-        if len(hn) > 60:
-            hn = hn[:60] + "…"
-        items.append(
-            {
-                "id": row.id,
-                "status": row.status,
-                "clinic_store": row.clinic_store,
-                "appointment_at": row.appointment_at,
-                "phone_masked": mask_phone(row.phone),
-                "note": notes,
-                "cat_nickname": row.cat_nickname or "",
-                "cat_gender": row.cat_gender or "",
-                "age_estimate": row.age_estimate or "",
-                "health_note_brief": hn,
-                "created_at": (row.created_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if row.created_at else "",
-                "updated_at": (row.updated_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M") if row.updated_at else "",
-                **public_flags(row),
-            }
+    base_url = str(request.base_url).rstrip("/")
+    items = [
+        serialize_list_item(
+            row,
+            base_url=base_url,
+            secret=_SESSION_SECRET,
+            openid=openid,
+            public_flags=public_flags(row),
         )
-    return {"openid": openid, "items": items}
+        for row in rows
+    ]
+    counts = count_status_groups(db, openid, keyword)
+    return {
+        "openid": openid,
+        "items": items,
+        "total": total,
+        "has_more": page * page_size < total,
+        "page": page,
+        "page_size": page_size,
+        "counts": counts,
+        "status_group": status_group,
+        "q": keyword,
+    }
 
 
 @app.post("/api/wechat/my-appointments")
@@ -13093,6 +13135,45 @@ async def serve_file(media_id: int, request: Request, db: Session = Depends(get_
     elif ext in (".avi",):
         ctype = "video/x-msvideo"
     return FileResponse(path, media_type=ctype or "application/octet-stream", headers={"Accept-Ranges": "bytes"})
+
+
+@app.get("/api/wechat/app-media/{media_id}")
+async def api_wechat_app_media(
+    media_id: int,
+    thumb: str = Query("0"),
+    exp: str = Query(""),
+    oid: str = Query(""),
+    sig: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    """本人订单照片。小程序 image 无法带自定义 Header，因此使用短期 HMAC 签名。"""
+    wants_thumb = str(thumb or "").strip() in {"1", "true", "yes"}
+    owner = (oid or "").strip()[:64]
+    if not verify_media_token(_SESSION_SECRET, media_id, owner, wants_thumb, exp, sig):
+        raise HTTPException(403, "照片链接无效或已过期")
+    media = db.get(MediaFile, media_id)
+    if not media:
+        raise HTTPException(404, "照片不存在")
+    app_row = db.get(Application, media.application_id)
+    if not app_row:
+        raise HTTPException(404, "照片不存在")
+    if not _application_visible_to_openid(db, app_row, owner):
+        raise HTTPException(403, "只能查看已绑定到当前微信的申请照片")
+    if not is_display_image(media):
+        raise HTTPException(404, "照片不存在")
+    src = resolve_media_path(media.stored_path or "")
+    if src is None:
+        raise HTTPException(404, "照片不存在")
+    if wants_thumb:
+        cached = ensure_thumbnail(media)
+        if cached is None:
+            raise HTTPException(404, "照片不存在")
+        return FileResponse(cached, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+    return FileResponse(
+        src,
+        media_type=media_content_type(src),
+        headers={"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.get("/api/showcase")
