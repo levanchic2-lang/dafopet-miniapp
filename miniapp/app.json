@@ -9,6 +9,7 @@
     "pages/appointment/index",
     "pages/appointment/list",
     "pages/status/status",
+    "pages/status/detail",
     "pages/showcase/showcase",
     "pages/feedback/index",
     "pages/rabies/index",

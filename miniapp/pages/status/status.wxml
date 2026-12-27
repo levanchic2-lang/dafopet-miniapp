@@ -1,153 +1,127 @@
-<view class="card">
+<view class="page">
   <view class="title">我的订单</view>
-  <view class="sub">一个救助人可提交多个流浪猫申请；点一下即可查看当前进度。</view>
-  <view wx:if="{{notifyPrompt}}" style="margin-top:16rpx;padding:20rpx;background:#f8f1e7;border-left:6rpx solid #6b4423;">
-    <view style="font-size:28rpx;font-weight:700;color:#6b4423;">请开启通知提醒，否则收不到审核/预约/手术进度</view>
-    <button class="btn secondary" style="margin-top:12rpx;" bindtap="onReauthNotify">{{notifyOpenSettings ? '去设置打开通知' : '一键重新授权'}}</button>
+  <view class="sub">按猫名、编号或地点查找；点卡片查看进度和照片。</view>
+
+  <view wx:if="{{notifyPrompt}}" class="notify-banner">
+    <view class="notify-title">请开启通知提醒，否则收不到审核/预约/手术进度</view>
+    <button class="btn secondary" bindtap="onReauthNotify">{{notifyOpenSettings ? '去设置打开通知' : '一键重新授权'}}</button>
   </view>
 
-  <view wx:if="{{!openid}}" class="sub" style="margin-top:10rpx;">
+  <view wx:if="{{!openid}}" class="bind-block">
     <button class="btn secondary" loading="{{bindLoading}}" disabled="{{bindLoading}}" bindtap="bindAccount">
       绑定账号（开启通知）
     </button>
-    <view class="sub" wx:if="{{bindStatusText}}" style="margin-top:10rpx;">{{bindStatusText}}</view>
+    <view class="sub" wx:if="{{bindStatusText}}">{{bindStatusText}}</view>
   </view>
 
-  <view wx:if="{{myOrdersLoading}}" class="sub" style="margin-top:12rpx;">正在加载…</view>
-  <view wx:if="{{!myOrdersLoading && (!myOrders || !myOrders.length)}}" class="sub" style="margin-top:12rpx;">
-    暂无订单。若你曾在未绑定账号时提交过，可在下方"找回历史订单"里输入手机号与身份证号进行关联。
+  <view class="toolbar">
+    <view class="search-row">
+      <input
+        class="search-input"
+        placeholder="搜索猫名、订单号、地点或流浪状况"
+        value="{{keyword}}"
+        confirm-type="search"
+        bindinput="onKeywordInput"
+      />
+      <view wx:if="{{keyword}}" class="search-clear" bindtap="clearKeyword">清空</view>
+    </view>
+    <view class="filter-row">
+      <view class="chip {{statusGroup === 'all' ? 'chip-on' : ''}}" data-group="all" bindtap="onStatusGroupTap">全部 {{counts.all}}</view>
+      <view class="chip {{statusGroup === 'in_progress' ? 'chip-on' : ''}}" data-group="in_progress" bindtap="onStatusGroupTap">进行中 {{counts.in_progress}}</view>
+      <view class="chip {{statusGroup === 'completed' ? 'chip-on' : ''}}" data-group="completed" bindtap="onStatusGroupTap">已完成 {{counts.completed}}</view>
+      <view class="view-toggle" bindtap="toggleViewMode">{{viewMode === 'grid' ? '图文列表' : '照片墙'}}</view>
+    </view>
   </view>
 
-  <!-- 找回历史订单 -->
-  <view wx:if="{{openid && !myOrdersLoading && (!myOrders || !myOrders.length)}}" class="claim-card">
+  <view wx:if="{{myOrdersLoading}}" class="sub load-tip">正在加载…</view>
+
+  <view wx:if="{{!myOrdersLoading && emptyKind === 'none'}}" class="sub load-tip">
+    暂无订单。若你曾在未绑定账号时提交过，可在下方找回历史订单。
+  </view>
+  <view wx:if="{{!myOrdersLoading && emptyKind === 'search'}}" class="sub load-tip">
+    没有找到符合条件的订单，试试换个关键词或筛选。
+  </view>
+
+  <view wx:if="{{openid && !myOrdersLoading && emptyKind === 'none'}}" class="claim-card">
     <view class="claim-title">找回历史订单</view>
-    <view class="claim-sub">用于把你之前提交但未写入 openid 的订单，关联到本账号（不会覆盖他人/已有 openid 的记录）。</view>
+    <view class="claim-sub">用于把你之前提交但未写入账号的订单关联到本微信，不会覆盖他人记录。</view>
     <input class="claim-input" type="number" maxlength="11" placeholder="请输入提交申请时的手机号" bindinput="onClaimPhoneInput" value="{{claimPhone}}" />
     <input class="claim-input" maxlength="18" placeholder="请输入提交申请时的身份证号（15/18位）" bindinput="onClaimIdInput" value="{{claimIdNumber}}" />
     <button class="btn" loading="{{claimLoading}}" disabled="{{claimLoading}}" bindtap="claimHistoryOrders">找回</button>
-    <view class="sub" wx:if="{{claimStatusText}}" style="margin-top:10rpx;">{{claimStatusText}}</view>
+    <view class="sub" wx:if="{{claimStatusText}}">{{claimStatusText}}</view>
   </view>
 
-  <!-- 订单列表 -->
-  <view
-    wx:for="{{myOrders}}"
-    wx:key="id"
-    wx:for-item="order"
-    wx:for-index="oidx"
-    class="order-item {{order.expanded ? 'order-item-open' : ''}}"
-  >
-    <!-- 摘要行（点击展开/折叠） -->
-    <view class="order-summary" data-id="{{order.id}}" data-index="{{oidx}}" bindtap="tapOrder">
-      <view class="order-top">
-        <text class="tag">#{{order.id}}</text>
-        <text class="tag">{{order.status_zh}}</text>
-        <text class="order-arrow">{{order.expanded ? '▲' : '▼'}}</text>
+  <view wx:if="{{viewMode === 'list'}}">
+    <view wx:for="{{monthGroups}}" wx:key="month_key" wx:for-item="group" class="month-block">
+      <view class="month-label">{{group.month_label}}</view>
+      <view
+        wx:for="{{group.orders}}"
+        wx:key="id"
+        wx:for-item="order"
+        class="order-card"
+        data-id="{{order.id}}"
+        bindtap="openDetail"
+      >
+        <view class="thumb-wrap" catchtap="previewCover" data-url="{{order.cover_url}}">
+          <image
+            wx:if="{{order.has_cover}}"
+            class="thumb"
+            src="{{order.cover_thumb_url}}"
+            mode="aspectFill"
+            lazy-load="{{true}}"
+          />
+          <image
+            wx:else
+            class="thumb"
+            src="/images/cat-placeholder.png"
+            mode="aspectFill"
+          />
+        </view>
+        <view class="order-main">
+          <view class="order-name">{{order.cat_title}}</view>
+          <view class="order-meta">
+            <text class="tag">#{{order.id}}</text>
+            <text class="tag">{{order.status_zh}}</text>
+          </view>
+          <view class="order-sub">{{order.clinic_store || '未选门店'}}</view>
+          <view class="order-sub">更新 {{order.updated}}</view>
+        </view>
       </view>
-      <view class="order-cat">{{order.cat_title}}</view>
-      <view class="sub">性别：{{order.cat_gender_zh}}　年龄：{{order.age_estimate || '未填'}}</view>
-      <view class="sub">门店：{{order.clinic_store || '未选'}}</view>
-      <view class="sub" wx:if="{{order.health_note_brief}}">流浪状况：{{order.health_note_brief}}</view>
-      <view class="sub">更新时间：{{order.updated}}</view>
-      <view wx:if="{{order.idle_notice}}" class="idle-note">{{order.idle_notice}}</view>
-      <view wx:if="{{order.quarantine_notice}}" class="quarantine-note">{{order.quarantine_notice}}</view>
     </view>
+  </view>
 
-    <!-- 展开详情 -->
-    <view wx:if="{{order.expanded}}" class="order-detail">
-      <view wx:if="{{order.detailLoading}}" class="sub" style="padding:16rpx 0;">正在加载详情…</view>
-      <view wx:if="{{order.detailError && !order.detailLoading}}" class="sub" style="padding:16rpx 0;color:#7a2828;">{{order.detailError}}</view>
-
-      <view wx:if="{{order.detail && !order.detailLoading}}">
-        <!-- 进度时间线 -->
-        <view class="step-card">
-          <view class="step-title">进度</view>
-          <view class="step-desc">{{order.detail.view.status_desc}}</view>
-          <view class="timeline-panel">
-            <view
-              wx:for="{{order.detail.view.timeline_steps}}"
-              wx:key="key"
-              wx:for-item="step"
-              wx:for-index="sidx"
-              class="timeline-item"
-            >
-              <view class="timeline-rail">
-                <view class="timeline-dot {{step.state}}"></view>
-                <view wx:if="{{!step.is_last}}" class="timeline-line {{step.line_state}}"></view>
-              </view>
-              <view class="timeline-body">
-                <view class="timeline-head">
-                  <view class="timeline-label {{step.state}}">{{step.label}}</view>
-                  <text wx:if="{{step.tag}}" class="timeline-chip {{step.state}}">{{step.tag}}</text>
-                </view>
-                <view wx:if="{{step.meta}}" class="timeline-meta">{{step.meta}}</view>
-              </view>
-            </view>
-          </view>
-
-          <!-- 下一步 -->
-          <view class="next-card">
-            <view class="next-k">下一步</view>
-            <view class="next-v">{{order.detail.view.next_action}}</view>
-          </view>
-
-          <view wx:if="{{order.detail.view.idle_notice}}" class="idle-note">{{order.detail.view.idle_notice}}</view>
-          <view wx:if="{{order.detail.view.quarantine_notice}}" class="quarantine-note">{{order.detail.view.quarantine_notice}}</view>
-
-          <!-- 去预约按钮 -->
-          <view wx:if="{{order.detail.view.can_book}}" style="margin-top:16rpx;">
-            <button class="btn" data-index="{{oidx}}" bindtap="goBookTNR">去预约</button>
-          </view>
-          <view wx:if="{{order.detail.view.can_restart}}" style="margin-top:16rpx;">
-            <button class="btn" data-index="{{oidx}}" bindtap="goRestart">重新申请</button>
-          </view>
-
-          <!-- 终止原因 -->
-          <view wx:if="{{order.detail.view.terminated}}" class="reason-card">
-            <view class="next-k">原因</view>
-            <view class="next-v">{{order.detail.view.reason_text}}</view>
-          </view>
-
-          <!-- 拒绝/取消后引导重新申请 -->
-          <view wx:if="{{order.detail.view.status === 'rejected' || order.detail.view.status === 'cancelled'}}" style="margin-top:16rpx;">
-            <navigator url="/pages/index/index" open-type="navigate" style="text-decoration:none;">
-              <button class="btn secondary" style="width:100%;">重新申请</button>
-            </navigator>
-          </view>
-        </view>
-
-        <!-- 关键信息 -->
-        <view class="info-card">
-          <view class="label">关键信息</view>
-          <view class="kv">
-            <view class="k">门店</view><view class="v">{{order.detail.info.clinic_store || '未选'}}</view>
-            <view class="k">联系电话</view><view class="v">{{order.detail.info.phone_masked}}</view>
-            <view class="k">更新时间</view><view class="v">{{order.detail.info.updated_at || order.detail.info.created_at}}</view>
-            <view wx:if="{{!order.detail.view.terminated && order.detail.view.reason_text}}" class="k">备注</view>
-            <view wx:if="{{!order.detail.view.terminated && order.detail.view.reason_text}}" class="v">{{order.detail.view.reason_text}}</view>
-          </view>
-
-          <!-- 门店联系方式 -->
-          <view wx:if="{{order.detail.view.contact && (order.detail.view.contact.phone || order.detail.view.contact.landline || order.detail.view.contact.address)}}" class="label" style="margin-top:14rpx;">门店联系方式</view>
-          <view class="kv" wx:if="{{order.detail.view.contact && (order.detail.view.contact.phone || order.detail.view.contact.landline || order.detail.view.contact.address)}}">
-            <view class="k" wx:if="{{order.detail.view.contact.phone}}">电话</view>
-            <view class="v" wx:if="{{order.detail.view.contact.phone}}"><text selectable="{{true}}">{{order.detail.view.contact.phone}}</text></view>
-            <view class="k" wx:if="{{order.detail.view.contact.landline}}">座机</view>
-            <view class="v" wx:if="{{order.detail.view.contact.landline}}"><text selectable="{{true}}">{{order.detail.view.contact.landline}}</text></view>
-            <view class="k" wx:if="{{order.detail.view.contact.address}}">地址</view>
-            <view class="v" wx:if="{{order.detail.view.contact.address}}"><text selectable="{{true}}">{{order.detail.view.contact.address}}</text></view>
-          </view>
-        </view>
-
-        <!-- 通知记录 -->
-        <view class="label">通知记录</view>
-        <view wx:if="{{!order.detail.view.notifications || !order.detail.view.notifications.length}}" class="sub">暂无通知记录</view>
+  <view wx:else>
+    <view wx:for="{{monthGroups}}" wx:key="month_key" wx:for-item="group" class="month-block">
+      <view class="month-label">{{group.month_label}}</view>
+      <view class="grid">
         <view
-          wx:for="{{order.detail.view.notifications}}"
-          wx:key="created_at"
-          wx:for-item="notif"
-          class="sub"
-        >{{notif.created_at}} · {{notif.channel_zh}} · {{notif.success_zh}}</view>
+          wx:for="{{group.orders}}"
+          wx:key="id"
+          wx:for-item="order"
+          class="grid-card"
+          data-id="{{order.id}}"
+          bindtap="openDetail"
+        >
+          <image
+            wx:if="{{order.has_cover}}"
+            class="grid-thumb"
+            src="{{order.cover_thumb_url}}"
+            mode="aspectFill"
+            lazy-load="{{true}}"
+          />
+          <image
+            wx:else
+            class="grid-thumb"
+            src="/images/cat-placeholder.png"
+            mode="aspectFill"
+          />
+          <view class="grid-name">{{order.cat_title}}</view>
+          <view class="grid-meta">#{{order.id}} · {{order.status_zh}}</view>
+        </view>
       </view>
     </view>
   </view>
+
+  <view wx:if="{{loadingMore}}" class="sub load-tip">正在加载更多…</view>
+  <view wx:if="{{loadedAll}}" class="sub load-tip">已加载全部 {{total}} 条</view>
 </view>
