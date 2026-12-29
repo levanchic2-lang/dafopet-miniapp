@@ -29041,12 +29041,63 @@ async def admin_stocktake_session(
         items_q = items_q.filter(StocktakeItem.item_name.ilike(f"%{q}%"))
     sit_items = items_q.order_by(StocktakeItem.category, StocktakeItem.item_name).all()
     counted = sum(1 for x in sit_items if x.actual_qty is not None)
+    # 汇总按整张盘点单的已保存账面/实盘计算，不受搜索筛选影响
+    all_sit_items = (
+        db.query(StocktakeItem)
+        .filter(StocktakeItem.session_id == session_id)
+        .all()
+    )
+    item_ids = [si.item_id for si in all_sit_items if si.item_id]
+    cost_by_item_id: dict[int, float] = {}
+    if item_ids:
+        for inv_id, cost_price in (
+            db.query(InventoryItem.id, InventoryItem.cost_price)
+            .filter(InventoryItem.id.in_(item_ids))
+            .all()
+        ):
+            cost_by_item_id[int(inv_id)] = float(cost_price or 0.0)
+    from app.services.stocktake_cost import (
+        format_money,
+        format_net_cost,
+        format_rate,
+        item_cost_price,
+        summarize_stocktake_cost,
+    )
+    cost_summary = summarize_stocktake_cost(all_sit_items, cost_by_item_id)
+    cost_rows = [
+        {
+            "id": si.id,
+            "system_qty": float(si.system_qty if si.system_qty is not None else 0.0),
+            "actual_qty": None if si.actual_qty is None else float(si.actual_qty),
+            "cost_price": item_cost_price(si.item_id, cost_by_item_id),
+        }
+        for si in all_sit_items
+    ]
+    cost_summary_display = {
+        "book_cost": format_money(cost_summary["book_cost"]),
+        "actual_cost": format_money(cost_summary["actual_cost"]),
+        "surplus_cost": format_money(cost_summary["surplus_cost"]),
+        "shortage_cost": format_money(cost_summary["shortage_cost"]),
+        "net_cost": format_net_cost(cost_summary),
+        "net_rate": format_rate(cost_summary["net_rate"]),
+        "abs_rate": format_rate(cost_summary["abs_rate"]),
+        "net_label": cost_summary["net_label"],
+        "scope_note": cost_summary["scope_note"],
+        "counted_count": cost_summary["counted_count"],
+        "uncounted_count": cost_summary["uncounted_count"],
+        "negative_book_note": cost_summary["negative_book_note"],
+        "has_negative_book_qty": cost_summary["has_negative_book_qty"],
+    }
     return templates.TemplateResponse(request, "uk/stocktake_session.html", {
         "request": request, "sess": sess, "sit_items": sit_items,
         "q": q, "counted": counted,
         "categories": INVENTORY_CATEGORIES,
         "csrf_token": request.session.get("csrf_token", ""),
         "title": f"盘点：{sess.name}",
+        "cost_summary": cost_summary,
+        "cost_summary_display": cost_summary_display,
+        "cost_rows": cost_rows,
+        "cost_by_item_id": cost_by_item_id,
     })
 
 

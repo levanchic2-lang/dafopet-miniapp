@@ -140,6 +140,13 @@ def run_apply_units() -> int:
     )
     if my_apps.returncode != 0:
         return my_apps.returncode
+    print("[0/4] 盘点差异成本汇总")
+    stocktake_cost = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_stocktake_cost_summary.py")],
+        cwd=ROOT,
+    )
+    if stocktake_cost.returncode != 0:
+        return stocktake_cost.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")
