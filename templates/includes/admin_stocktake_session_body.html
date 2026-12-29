@@ -30,6 +30,60 @@
  {% endif %}
 </div>
 
+{# 差异成本汇总：继续盘点与已完成详情共用同一口径 #}
+<style>
+#stocktake-cost-summary .stat-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+#stocktake-cost-summary .stat-card { padding: 14px 12px !important; }
+#stocktake-cost-summary .stat-num { font-size: 15pt; white-space: nowrap; }
+#stocktake-cost-summary .stat-label { letter-spacing: 1px; }
+@media (max-width: 1100px) {
+  #stocktake-cost-summary .stat-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 700px) {
+  #stocktake-cost-summary .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+<div class="card" id="stocktake-cost-summary" style="margin-bottom:1rem;">
+ <div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem;flex-wrap:wrap;margin-bottom:0.85rem;">
+  <h2 style="margin:0;font-size:1rem;">差异成本汇总</h2>
+  <p id="st-scope-note" style="margin:0;font-size:0.82rem;color:var(--muted);">{{ cost_summary_display['scope_note'] }}</p>
+ </div>
+ <div class="stat-grid" style="margin-bottom:0;">
+  <div class="stat-card">
+   <div class="stat-label">账面总成本</div>
+   <div class="stat-num" id="st-book-cost">¥{{ cost_summary_display['book_cost'] }}</div>
+  </div>
+  <div class="stat-card">
+   <div class="stat-label">实盘总成本</div>
+   <div class="stat-num" id="st-actual-cost">¥{{ cost_summary_display['actual_cost'] }}</div>
+  </div>
+  <div class="stat-card s-ok">
+   <div class="stat-label">盘盈成本</div>
+   <div class="stat-num" id="st-surplus-cost">¥{{ cost_summary_display['surplus_cost'] }}</div>
+  </div>
+  <div class="stat-card s-warn">
+   <div class="stat-label">盘亏成本（减少）</div>
+   <div class="stat-num" id="st-shortage-cost">¥{{ cost_summary_display['shortage_cost'] }}</div>
+  </div>
+  <div class="stat-card">
+   <div class="stat-label">净差异成本</div>
+   <div class="stat-num" id="st-net-cost">¥{{ cost_summary_display['net_cost'] }}</div>
+  </div>
+  <div class="stat-card">
+   <div class="stat-label">净差异率</div>
+   <div class="stat-num" id="st-net-rate">{{ cost_summary_display['net_rate'] }}</div>
+  </div>
+  <div class="stat-card">
+   <div class="stat-label">绝对差异率</div>
+   <div class="stat-num" id="st-abs-rate">{{ cost_summary_display['abs_rate'] }}</div>
+  </div>
+ </div>
+ <p style="margin:0.75rem 0 0;font-size:0.78rem;color:var(--muted);">
+  成本按库存目录进价（最新进价）计算。数量取本盘点单保存的账面数与实盘数，差异与下表「差异」列一致。盘亏成本按减少金额的绝对值显示。
+ </p>
+</div>
+<script type="application/json" id="stocktake-cost-rows">{{ cost_rows | tojson }}</script>
+
 <!-- 盘点表单 -->
 <form method="post" id="stocktake-form">
  <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
@@ -51,7 +105,10 @@
  {% set cat_label = categories[si.category].label if si.category in categories else si.category %}
  {% set has_variance = si.actual_qty is not none and si.actual_qty != si.system_qty %}
  <tr style="border-bottom:1px solid var(--border);{% if has_variance %}background:#fffbeb;{% endif %}"
- id="row-{{ si.id }}">
+ id="row-{{ si.id }}"
+ data-si-id="{{ si.id }}"
+ data-system-qty="{{ si.system_qty }}"
+ data-cost-price="{{ cost_by_item_id[si.item_id] if si.item_id and si.item_id in cost_by_item_id else 0 }}">
  <td style="padding:0.5rem 1rem;font-weight:600;">{{ si.item_name }}</td>
  <td style="padding:0.5rem 0.75rem;color:var(--muted);font-size:0.82rem;">{{ cat_label }}</td>
  <td style="padding:0.5rem 0.75rem;text-align:right;color:var(--muted);">
@@ -127,6 +184,7 @@ function updateVariance(siId, systemQty, inputVal, unit) {
  if (inputVal === '' || inputVal === null) {
  cell.innerHTML = '<span style="color:var(--muted);">—</span>';
  updateFilledCount();
+ updateCostSummaryFromInputs();
  return;
  }
  var actual = parseFloat(inputVal);
@@ -139,6 +197,7 @@ function updateVariance(siId, systemQty, inputVal, unit) {
  var row = document.getElementById('row-' + siId);
  if (row) row.style.background = (diff !== 0) ? '#fffbeb' : '';
  updateFilledCount();
+ updateCostSummaryFromInputs();
 }
 
 function updateFilledCount() {
@@ -146,5 +205,87 @@ function updateFilledCount() {
  var filled = Array.from(inputs).filter(function(i) { return i.value.trim() !== ''; }).length;
  var el = document.getElementById('filled-count');
  if (el) el.textContent = filled;
+}
+
+function _stMoney(n) {
+ return (Math.round((Number(n) + Number.EPSILON) * 100) / 100).toFixed(2);
+}
+
+function _stReadCostRows() {
+ var el = document.getElementById('stocktake-cost-rows');
+ if (!el) return [];
+ try { return JSON.parse(el.textContent || '[]'); } catch (e) { return []; }
+}
+
+function _stWriteCostRows(rows) {
+ var el = document.getElementById('stocktake-cost-rows');
+ if (el) el.textContent = JSON.stringify(rows);
+}
+
+function updateCostSummaryFromInputs() {
+ var rows = _stReadCostRows();
+ if (!rows.length) return;
+ var byId = {};
+ rows.forEach(function(r) { byId[String(r.id)] = r; });
+ document.querySelectorAll('input[name^="actual_"]').forEach(function(inp) {
+  var id = String(inp.name).replace('actual_', '');
+  var row = byId[id];
+  if (!row) return;
+  var raw = (inp.value || '').trim();
+  if (raw === '') {
+   row.actual_qty = null;
+   return;
+  }
+  var actual = parseFloat(raw);
+  row.actual_qty = isNaN(actual) ? null : actual;
+ });
+ _stWriteCostRows(rows);
+ renderCostSummary(rows);
+}
+
+function renderCostSummary(rows) {
+ var book = 0, actualCost = 0, surplus = 0, shortage = 0;
+ var counted = 0, uncounted = 0;
+ rows.forEach(function(r) {
+  if (r.actual_qty === null || r.actual_qty === undefined || r.actual_qty === '') {
+   uncounted += 1;
+   return;
+  }
+  counted += 1;
+  var systemQty = Number(r.system_qty) || 0;
+  var actualQty = Number(r.actual_qty) || 0;
+  var cost = Number(r.cost_price) || 0;
+  book += systemQty * cost;
+  actualCost += actualQty * cost;
+  var diff = actualQty - systemQty;
+  if (diff > 0) surplus += diff * cost;
+  else if (diff < 0) shortage += (-diff) * cost;
+ });
+ var net = surplus - shortage;
+ var absCost = surplus + shortage;
+ var ratesOk = Math.abs(book) > 1e-12;
+ var netLabel = net > 1e-12 ? '盈' : (net < -1e-12 ? '亏' : '持平');
+ var netText;
+ if (netLabel === '盈') netText = '¥+' + _stMoney(net) + ' 盈';
+ else if (netLabel === '亏') netText = '¥-' + _stMoney(Math.abs(net)) + ' 亏';
+ else netText = '¥0.00 持平';
+ var setText = function(id, text) {
+  var node = document.getElementById(id);
+  if (node) node.textContent = text;
+ };
+ setText('st-book-cost', '¥' + _stMoney(book));
+ setText('st-actual-cost', '¥' + _stMoney(actualCost));
+ setText('st-surplus-cost', '¥' + _stMoney(surplus));
+ setText('st-shortage-cost', '¥' + _stMoney(shortage));
+ setText('st-net-cost', netText);
+ setText('st-net-rate', ratesOk ? ((net / book) * 100).toFixed(2) + '%' : '—');
+ setText('st-abs-rate', ratesOk ? ((absCost / book) * 100).toFixed(2) + '%' : '—');
+ var note = '仅统计已录入实盘的 ' + counted + ' 个品目';
+ if (uncounted) note += '；未录入 ' + uncounted + ' 个不计入，避免把未盘当成盘亏';
+ setText('st-scope-note', note);
+}
+
+if (document.querySelector('input[name^="actual_"]')) {
+ updateCostSummaryFromInputs();
 }
 </script>
