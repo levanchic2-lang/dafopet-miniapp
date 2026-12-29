@@ -81,6 +81,7 @@
  <p style="margin:0.75rem 0 0;font-size:0.78rem;color:var(--muted);">
   成本按库存目录进价（最新进价）计算。数量取本盘点单保存的账面数与实盘数，差异与下表「差异」列一致。盘亏成本按减少金额的绝对值显示。
  </p>
+ <p id="st-neg-book-note" style="margin:0.4rem 0 0;font-size:0.78rem;color:var(--muted);{% if not cost_summary_display['has_negative_book_qty'] %}display:none;{% endif %}">{{ cost_summary_display['negative_book_note'] }}</p>
 </div>
 <script type="application/json" id="stocktake-cost-rows">{{ cost_rows | tojson }}</script>
 
@@ -244,26 +245,30 @@ function updateCostSummaryFromInputs() {
 }
 
 function renderCostSummary(rows) {
- var book = 0, actualCost = 0, surplus = 0, shortage = 0;
- var counted = 0, uncounted = 0;
+ var book = 0, actualCost = 0, surplus = 0, shortage = 0, rateBase = 0;
+ var counted = 0, uncounted = 0, hasNegativeBook = false;
  rows.forEach(function(r) {
   if (r.actual_qty === null || r.actual_qty === undefined || r.actual_qty === '') {
    uncounted += 1;
    return;
   }
   counted += 1;
-  var systemQty = Number(r.system_qty) || 0;
-  var actualQty = Number(r.actual_qty) || 0;
+  var systemQty = Number(r.system_qty);
+  if (!isFinite(systemQty)) systemQty = 0;
+  var actualQty = Number(r.actual_qty);
+  if (!isFinite(actualQty)) actualQty = 0;
   var cost = Number(r.cost_price) || 0;
   book += systemQty * cost;
   actualCost += actualQty * cost;
+  rateBase += Math.abs(systemQty) * cost;
+  if (systemQty < 0) hasNegativeBook = true;
   var diff = actualQty - systemQty;
   if (diff > 0) surplus += diff * cost;
   else if (diff < 0) shortage += (-diff) * cost;
  });
  var net = surplus - shortage;
  var absCost = surplus + shortage;
- var ratesOk = Math.abs(book) > 1e-12;
+ var ratesOk = Math.abs(rateBase) > 1e-12;
  var netLabel = net > 1e-12 ? '盈' : (net < -1e-12 ? '亏' : '持平');
  var netText;
  if (netLabel === '盈') netText = '¥+' + _stMoney(net) + ' 盈';
@@ -278,11 +283,21 @@ function renderCostSummary(rows) {
  setText('st-surplus-cost', '¥' + _stMoney(surplus));
  setText('st-shortage-cost', '¥' + _stMoney(shortage));
  setText('st-net-cost', netText);
- setText('st-net-rate', ratesOk ? ((net / book) * 100).toFixed(2) + '%' : '—');
- setText('st-abs-rate', ratesOk ? ((absCost / book) * 100).toFixed(2) + '%' : '—');
+ setText('st-net-rate', ratesOk ? ((net / rateBase) * 100).toFixed(2) + '%' : '—');
+ setText('st-abs-rate', ratesOk ? ((absCost / rateBase) * 100).toFixed(2) + '%' : '—');
  var note = '仅统计已录入实盘的 ' + counted + ' 个品目';
  if (uncounted) note += '；未录入 ' + uncounted + ' 个不计入，避免把未盘当成盘亏';
  setText('st-scope-note', note);
+ var negNote = document.getElementById('st-neg-book-note');
+ if (negNote) {
+  if (hasNegativeBook) {
+   negNote.style.display = '';
+   negNote.textContent = '差异率按账面数量的绝对值对应成本计算，避免负库存把账面总成本抵小。';
+  } else {
+   negNote.style.display = 'none';
+   negNote.textContent = '';
+  }
+ }
 }
 
 if (document.querySelector('input[name^="actual_"]')) {

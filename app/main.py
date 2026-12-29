@@ -29067,7 +29067,7 @@ async def admin_stocktake_session(
     cost_rows = [
         {
             "id": si.id,
-            "system_qty": float(si.system_qty or 0.0),
+            "system_qty": float(si.system_qty if si.system_qty is not None else 0.0),
             "actual_qty": None if si.actual_qty is None else float(si.actual_qty),
             "cost_price": item_cost_price(si.item_id, cost_by_item_id),
         }
@@ -29085,6 +29085,8 @@ async def admin_stocktake_session(
         "scope_note": cost_summary["scope_note"],
         "counted_count": cost_summary["counted_count"],
         "uncounted_count": cost_summary["uncounted_count"],
+        "negative_book_note": cost_summary["negative_book_note"],
+        "has_negative_book_qty": cost_summary["has_negative_book_qty"],
     }
     return templates.TemplateResponse(request, "uk/stocktake_session.html", {
         "request": request, "sess": sess, "sit_items": sit_items,

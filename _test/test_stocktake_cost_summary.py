@@ -93,6 +93,9 @@ assert surplus["net_cost"] == 10.0
 assert surplus["net_label"] == "盈"
 assert abs(surplus["net_rate"] - 0.2) < 1e-9
 assert abs(surplus["abs_rate"] - 0.2) < 1e-9
+assert surplus["has_negative_book_qty"] is False
+assert surplus["negative_book_note"] == ""
+assert abs(surplus["rate_base"] - surplus["book_cost"]) < 1e-9
 
 shortage = summarize_stocktake_cost(
     [_item(1, 10, 7)],
@@ -120,6 +123,8 @@ assert both["net_label"] == "亏"
 assert abs(both["abs_rate"] - (22.0 / 82.0)) < 1e-9
 # 净差异会被盈亏抵消，绝对差异率必须同时看见两边
 assert abs(both["net_rate"]) < abs(both["abs_rate"])
+assert both["has_negative_book_qty"] is False
+assert abs(both["rate_base"] - 82.0) < 1e-9
 
 zero_book = summarize_stocktake_cost(
     [_item(1, 0, 3), _item(2, 4, 4)],
@@ -133,6 +138,7 @@ assert zero_book["net_rate"] is None
 assert zero_book["abs_rate"] is None
 assert format_rate(zero_book["net_rate"]) == "—"
 assert format_rate(zero_book["abs_rate"]) == "—"
+assert zero_book["rate_base"] == 0.0
 
 uncounted = summarize_stocktake_cost(
     [_item(1, 10, 10), _item(2, 100, None)],
@@ -154,6 +160,37 @@ assert abs(decimal_and_empty_cost["surplus_cost"] - 1.65) < 1e-9
 assert decimal_and_empty_cost["shortage_cost"] == 0.0
 assert abs(decimal_and_empty_cost["book_cost"] - 4.95) < 1e-9
 assert abs(decimal_and_empty_cost["actual_cost"] - 6.6) < 1e-9
+
+# 负账面数量：账面总成本仍按代数和显示，差异率分母改用绝对值，绝对差异率必须为正
+negative_book = summarize_stocktake_cost(
+    [_item(1, 10, 12), _item(2, -20, -18), _item(3, -100, None)],
+    {1: 5.0, 2: 4.0, 3: 9.0},
+)
+assert negative_book["book_cost"] == -30.0
+assert negative_book["actual_cost"] == -12.0
+assert negative_book["surplus_cost"] == 18.0
+assert negative_book["shortage_cost"] == 0.0
+assert negative_book["rate_base"] == 130.0
+assert negative_book["has_negative_book_qty"] is True
+assert "绝对值" in negative_book["negative_book_note"]
+assert negative_book["counted_count"] == 2
+assert negative_book["uncounted_count"] == 1
+assert abs(negative_book["net_rate"] - (18.0 / 130.0)) < 1e-9
+assert abs(negative_book["abs_rate"] - (18.0 / 130.0)) < 1e-9
+assert negative_book["abs_rate"] > 0
+# 若仍用账面总成本做分母，绝对差异率会变成负数
+assert (18.0 / negative_book["book_cost"]) < 0
+
+# 负账面但成本为 0：分母仍为 0，差异率不可计算
+negative_zero_cost = summarize_stocktake_cost(
+    [_item(1, -8, -5)],
+    {1: 0.0},
+)
+assert negative_zero_cost["book_cost"] == 0.0
+assert negative_zero_cost["rate_base"] == 0.0
+assert negative_zero_cost["net_rate"] is None
+assert negative_zero_cost["abs_rate"] is None
+assert format_rate(negative_zero_cost["abs_rate"]) == "—"
 
 
 # ── 页面：继续盘点与完成后详情口径一致 ──
@@ -288,6 +325,9 @@ assert continue_summary["net_rate"] == "-2.44%", continue_summary
 assert continue_summary["abs_rate"] == "26.83%", continue_summary
 assert "已录入实盘的 3 个品目" in continue_summary["scope"]
 assert "未录入 1 个不计入" in continue_summary["scope"]
+neg_note = re.search(r'id="st-neg-book-note"[^>]*>', continue_page.text)
+assert neg_note, "页面缺少负账面说明节点"
+assert "display:none" in neg_note.group(0)
 assert "+2.0" in continue_page.text
 assert "-3.0" in continue_page.text
 
@@ -356,5 +396,71 @@ assert "Infinity" not in zero_summary["net_rate"]
 assert "NaN" not in zero_summary["net_rate"]
 assert "NaN" not in zero_summary["abs_rate"]
 assert "NaN" not in zero_summary["book"]
+
+# 已完成盘点含负账面数量：账面总成本如实为负，绝对差异率为正，并显示说明
+db = SessionLocal()
+neg_item = InventoryItem(
+    name="负账面测试药品",
+    category="medication",
+    subcategory="general",
+    is_service=False,
+    unit="片",
+    sell_price=10,
+    cost_price=4,
+    stock_qty=-20,
+    store="横岗店",
+    created_by="test",
+)
+db.add(neg_item)
+db.flush()
+neg_session = StocktakeSession(
+    name="负账面盘点",
+    category_filter="medication",
+    status="completed",
+    operator="stocktake_admin",
+    item_count=2,
+)
+db.add(neg_session)
+db.flush()
+db.add(StocktakeItem(
+    session_id=neg_session.id,
+    item_id=surplus_id,
+    item_name="盘盈测试药片",
+    category="medication",
+    unit="片",
+    system_qty=10,
+    actual_qty=12,
+    variance=2,
+))
+db.add(StocktakeItem(
+    session_id=neg_session.id,
+    item_id=neg_item.id,
+    item_name="负账面测试药品",
+    category="medication",
+    unit="片",
+    system_qty=-20,
+    actual_qty=-18,
+    variance=2,
+))
+db.commit()
+neg_session_id = neg_session.id
+db.close()
+
+neg_page = client.get(f"/admin/stocktake/{neg_session_id}")
+assert neg_page.status_code == 200, neg_page.text[:400]
+neg_summary = extract_summary(neg_page.text)
+# 账面 10*5 + (-20)*4 = -30；实盘 12*5 + (-18)*4 = -12；盘盈 2*5 + 2*4 = 18
+# 分母 |10|*5 + |-20|*4 = 130；绝对差异率 18/130 = 13.85%，必须为正
+assert neg_summary["book"] == "¥-30.00", neg_summary
+assert neg_summary["actual"] == "¥-12.00", neg_summary
+assert neg_summary["surplus"] == "¥18.00", neg_summary
+assert neg_summary["shortage"] == "¥0.00", neg_summary
+assert neg_summary["abs_rate"] == "13.85%", neg_summary
+assert not neg_summary["abs_rate"].startswith("-"), neg_summary
+neg_note_html = re.search(r'id="st-neg-book-note"[^>]*>(.*?)</p>', neg_page.text, flags=re.S)
+assert neg_note_html, "负账面盘点页缺少说明"
+assert "display:none" not in neg_note_html.group(0)
+assert "差异率按账面数量的绝对值对应成本计算" in neg_note_html.group(1)
+assert "避免负库存把账面总成本抵小" in neg_note_html.group(1)
 
 print("stocktake cost summary tests passed")

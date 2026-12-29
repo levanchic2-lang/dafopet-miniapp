@@ -6,6 +6,10 @@
 与页面差异列 actual_qty - system_qty 对齐，不用今天的实时库存重算。
 
 未录入实盘（actual_qty 为 NULL）的品目不计入汇总，避免把未盘当成实盘 0 而虚增盘亏。
+
+账面总成本、实盘总成本按数量乘成本的代数和如实显示，负账面数量不改成 0。
+差异率分母改为已录入品目上 |账面数量| × 成本价 之和，避免负库存把分母抵小或变号。
+账面数量均不为负时，该分母等于账面总成本。
 """
 from __future__ import annotations
 
@@ -40,9 +44,11 @@ def summarize_stocktake_cost(
     actual_cost = 0.0
     surplus_cost = 0.0
     shortage_cost = 0.0
+    rate_base = 0.0
     counted_count = 0
     uncounted_count = 0
     total_count = 0
+    has_negative_book_qty = False
 
     for si in items:
         total_count += 1
@@ -56,6 +62,9 @@ def summarize_stocktake_cost(
         cost = item_cost_price(getattr(si, "item_id", None), cost_by_item_id)
         book_cost += system_qty * cost
         actual_cost += actual_qty * cost
+        rate_base += abs(system_qty) * cost
+        if system_qty < 0:
+            has_negative_book_qty = True
         diff_qty = actual_qty - system_qty
         if diff_qty > 0:
             surplus_cost += diff_qty * cost
@@ -64,9 +73,9 @@ def summarize_stocktake_cost(
 
     net_cost = surplus_cost - shortage_cost
     abs_cost = surplus_cost + shortage_cost
-    rates_computable = abs(book_cost) > 1e-12
-    net_rate = (net_cost / book_cost) if rates_computable else None
-    abs_rate = (abs_cost / book_cost) if rates_computable else None
+    rates_computable = abs(rate_base) > 1e-12
+    net_rate = (net_cost / rate_base) if rates_computable else None
+    abs_rate = (abs_cost / rate_base) if rates_computable else None
 
     if net_cost > 1e-12:
         net_label = "盈"
@@ -84,7 +93,9 @@ def summarize_stocktake_cost(
         "abs_cost": abs_cost,
         "net_rate": net_rate,
         "abs_rate": abs_rate,
+        "rate_base": rate_base,
         "rates_computable": rates_computable,
+        "has_negative_book_qty": has_negative_book_qty,
         "net_label": net_label,
         "counted_count": counted_count,
         "uncounted_count": uncounted_count,
@@ -92,6 +103,10 @@ def summarize_stocktake_cost(
         "scope_note": (
             f"仅统计已录入实盘的 {counted_count} 个品目"
             + (f"；未录入 {uncounted_count} 个不计入，避免把未盘当成盘亏" if uncounted_count else "")
+        ),
+        "negative_book_note": (
+            "差异率按账面数量的绝对值对应成本计算，避免负库存把账面总成本抵小。"
+            if has_negative_book_qty else ""
         ),
     }
 
