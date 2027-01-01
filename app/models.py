@@ -927,6 +927,7 @@ class TnrStoreConfig(Base):
     store_name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
     tnr_monthly_quota: Mapped[int] = mapped_column(Integer, default=30)   # 每月最大已确认 TNR 预约数
     tnr_accepting: Mapped[bool] = mapped_column(Boolean, default=True)    # 管理员手动开关
+    tnr_extra_daily_slot: Mapped[bool] = mapped_column(Boolean, default=False)  # 横岗店临时每日+1，默认关
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     updated_by: Mapped[str] = mapped_column(String(80), default="")
 

@@ -154,6 +154,13 @@ def run_apply_units() -> int:
     )
     if adoption.returncode != 0:
         return adoption.returncode
+    print("[0/4] 横岗店 TNR 临时每日名额")
+    extra_slot = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_tnr_henggang_extra_slot.py")],
+        cwd=ROOT,
+    )
+    if extra_slot.returncode != 0:
+        return extra_slot.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")
