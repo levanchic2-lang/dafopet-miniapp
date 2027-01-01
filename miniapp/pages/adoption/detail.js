@@ -71,20 +71,6 @@ Page({
     });
   },
 
-  onApplyAdopt() {
-    const pet = this.data.pet;
-    if (!pet || !pet.id) return;
-    if (pet.status === "adopted") {
-      wx.showToast({ title: "该动物已领养", icon: "none" });
-      return;
-    }
-    if (pet.status !== "available") {
-      wx.showToast({ title: "当前不可申请领养", icon: "none" });
-      return;
-    }
-    wx.navigateTo({ url: `/pages/adoption/sign?id=${pet.id}` });
-  },
-
   onCallPhone() {
     wx.showActionSheet({
       itemList: ["手机：" + PHONE_MOBILE, "座机：0755-28704890"],

@@ -171,7 +171,7 @@
  <div class="card">
  <h3 style="margin:0 0 0.75rem;font-size:0.95rem;">线下已签协议补录</h3>
  <p style="font-size:0.82rem;color:var(--muted);margin-bottom:0.75rem;">
- 客户主路径是在小程序签署领养协议。若已在线下签完纸质协议，请在此上传已签文件，并填写领养人信息。补录后状态变为已领养，并写入客户和宠物档案。未上传协议不能标记已领养。
+ 请在此上传已签署的纸质领养协议，并填写领养人信息。上传后状态变为已领养，并写入或匹配客户和宠物档案。未上传协议不能标记已领养。
  </p>
  <form method="post" action="/admin/adoption/{{ pet.id }}/adopt" enctype="multipart/form-data">
  <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>

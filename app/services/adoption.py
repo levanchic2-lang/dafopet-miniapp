@@ -334,8 +334,8 @@ def complete_adoption(
         raise AdoptionError("请填写领养人姓名")
     if not is_cn_mobile(phone):
         raise AdoptionError("请填写 11 位中国大陆手机号")
-    if channel == "online" and not signature_path:
-        raise AdoptionError("请手写签名")
+    if channel == "online":
+        raise AdoptionError("线上签署已关闭，请到院签署纸质领养协议", 409)
     if channel == "paper" and not agreement_path:
         raise AdoptionError("补录已领养必须上传已签署的协议")
 

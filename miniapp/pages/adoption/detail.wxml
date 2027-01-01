@@ -56,13 +56,12 @@
 
   <view wx:if="{{pet.status === 'adopted'}}" class="card adopted-card">
     <view class="section-title">已领养</view>
-    <view class="section-text">这只动物已经完成领养，不能再申请签署。</view>
+    <view class="section-text">这只动物已经完成领养。</view>
   </view>
 
   <view class="bottom-bar">
     <button class="contact-btn phone-btn" bindtap="onCallPhone">拨打电话</button>
-    <button wx:if="{{pet.status === 'available'}}" class="contact-btn adopt-btn" bindtap="onApplyAdopt">申请领养</button>
-    <button wx:else class="contact-btn cs-btn" open-type="contact">联系客服</button>
+    <button class="contact-btn cs-btn" open-type="contact">联系客服</button>
   </view>
 
 </view>

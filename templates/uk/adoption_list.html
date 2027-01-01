@@ -1,7 +1,7 @@
 {% extends "uk/_base.html" %}
 {% block title %}待领养管理 · 大风动物医院{% endblock %}
 {% block footer %}
-<footer class="uk-footer">待领养信息由医院发布 · 公开前请确认资料完整 · 领养需签署协议并完成建档</footer>
+<footer class="uk-footer">待领养信息由医院发布 · 公开前请确认资料完整 · 线下签署纸质协议后上传建档</footer>
 {% endblock %}
 {% block body %}
 <style>
@@ -25,13 +25,9 @@
     </h1>
   </div>
   <div style="display:flex;gap:10px;flex-wrap:wrap;">
-    <a href="/admin/adoption/template" class="btn secondary">领养协议模板</a>
     <a href="/admin/adoption/new" class="btn">新增动物</a>
   </div>
 </div>
 <hr class="ukc-rule-double"/>
-{% if not agreement_ready %}
-<div class="msg err">领养协议仍是草稿或尚未确认，客户暂时不能在小程序正式签署。请先到「领养协议模板」替换正文并确认。</div>
-{% endif %}
 {% include "includes/admin_adoption_list_body.html" %}
 {% endblock %}
