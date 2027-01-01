@@ -198,7 +198,7 @@ def save_upload(upload, prefix: str, *, allowed: set[str], max_size: int) -> str
     return str(dest)
 
 
-def save_signature_png(data_url: str, pet_id: int) -> str:
+def decode_signature_png(data_url: str) -> bytes:
     raw = (data_url or "").strip()
     if not raw:
         raise AdoptionError("请手写签名")
@@ -214,6 +214,11 @@ def save_signature_png(data_url: str, pet_id: int) -> str:
         raise AdoptionError("签名图片过大")
     if not blob.startswith(PNG_MAGIC):
         raise AdoptionError("签名必须是 PNG 图片")
+    return blob
+
+
+def save_signature_png(data_url: str, pet_id: int) -> str:
+    blob = decode_signature_png(data_url)
     ADOPTION_DIR.mkdir(parents=True, exist_ok=True)
     dest = ADOPTION_DIR / f"sign_{pet_id}_{int(datetime.utcnow().timestamp() * 1000)}.png"
     dest.write_bytes(blob)
@@ -253,6 +258,16 @@ def _apply_customer_fields(cust: Customer, *, name: str, phone: str, address: st
     if phone and not (cust.phone or "").strip():
         cust.phone = phone[:40]
     cust.updated_at = datetime.utcnow()
+
+
+def _reuse_or_create_medical_pet(db: Session, customer: Customer, adoption: AdoptionPet) -> Pet:
+    if adoption.medical_pet_id:
+        existing = db.get(Pet, adoption.medical_pet_id)
+        if existing:
+            if existing.customer_id != customer.id:
+                existing.customer_id = customer.id
+            return existing
+    return _create_medical_pet(db, customer, adoption)
 
 
 def _create_medical_pet(db: Session, customer: Customer, adoption: AdoptionPet) -> Pet:
@@ -340,7 +355,7 @@ def complete_adoption(
             )
             db.add(customer)
             db.flush()
-        medical_pet = _create_medical_pet(db, customer, pet)
+        medical_pet = _reuse_or_create_medical_pet(db, customer, pet)
         pet.adopter_name = name[:120]
         pet.adopter_phone = phone[:40]
         pet.adopter_address = address

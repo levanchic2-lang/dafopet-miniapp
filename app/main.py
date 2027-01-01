@@ -39693,6 +39693,10 @@ async def api_adoption_sign(pet_id: int, payload: dict = Body(...), db: Session 
     sms_code = str(payload.get("sms_code") or payload.get("code") or "").strip()
     if not sms_code:
         raise HTTPException(400, "请先验证手机号")
+    try:
+        adoption_svc.decode_signature_png(str(payload.get("signature") or ""))
+    except adoption_svc.AdoptionError as exc:
+        raise _adoption_http(exc) from exc
     sms_error = _verify_adoption_sms(db, phone, sms_code)
     if sms_error:
         raise HTTPException(400, sms_error)

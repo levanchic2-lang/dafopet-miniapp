@@ -488,6 +488,28 @@ def test_signature_must_be_png_and_leaves_no_file():
     pet = db.get(AdoptionPet, pet_id)
     assert pet.status == "available"
     assert pet.customer_id is None
+    unused = (
+        db.query(SmsVerificationCode)
+        .filter(
+            SmsVerificationCode.phone == "13800001011",
+            SmsVerificationCode.purpose == "adoption_sign",
+            SmsVerificationCode.used == False,  # noqa: E712
+        )
+        .one()
+    )
+    assert unused.attempt_count == 0
+    db.close()
+    retry = client.post(f"/api/adoption/{pet_id}/sign", json={
+        "name": "测试领养人壬",
+        "phone": "13800001011",
+        "sms_code": code,
+        "signature": png_signature(),
+    })
+    assert retry.status_code == 200, retry.text
+    db = SessionLocal()
+    pet = db.get(AdoptionPet, pet_id)
+    assert pet.status == "adopted"
+    assert pet.customer_id
     db.close()
     client.__exit__(None, None, None)
 
@@ -610,6 +632,66 @@ def test_undo_adoption_keeps_records_and_can_republish():
     client.__exit__(None, None, None)
 
 
+def test_readopt_reuses_medical_pet_for_new_customer():
+    client = login()
+    confirm_template(client)
+    pet_id = create_pet(client, name="再领养猫", status="available")
+    first = sign_online(client, pet_id, name="测试领养人寅", phone="13800001013")
+    assert first.status_code == 200, first.text
+    db = SessionLocal()
+    adoption = db.get(AdoptionPet, pet_id)
+    first_customer_id = adoption.customer_id
+    medical_pet_id = adoption.medical_pet_id
+    pet_count = db.query(Pet).count()
+    db.close()
+    assert first_customer_id and medical_pet_id
+
+    page = client.get(f"/admin/adoption/{pet_id}")
+    undone = client.post(
+        f"/admin/adoption/{pet_id}/undo-adopt",
+        data={"csrf_token": csrf(page.text), "confirm_undo": "yes"},
+    )
+    assert undone.status_code == 303
+    page = client.get(f"/admin/adoption/{pet_id}")
+    saved = client.post(
+        f"/admin/adoption/{pet_id}/edit",
+        data={
+            "csrf_token": csrf(page.text),
+            "name": "再领养猫",
+            "species": "cat",
+            "breed": "田园",
+            "age_estimate": "2岁",
+            "gender": "female",
+            "personality": "亲人",
+            "health_note": "精神好",
+            "requirements": "稳定住所",
+            "sterilized": "yes",
+            "vaccinated": "yes",
+            "dewormed": "no",
+            "status": "available",
+        },
+    )
+    assert saved.status_code == 303
+
+    second = sign_online(client, pet_id, name="测试领养人卯", phone="13800001014")
+    assert second.status_code == 200, second.text
+    db = SessionLocal()
+    adoption = db.get(AdoptionPet, pet_id)
+    medical = db.get(Pet, medical_pet_id)
+    new_customer = db.get(Customer, adoption.customer_id)
+    assert adoption.status == "adopted"
+    assert adoption.medical_pet_id == medical_pet_id
+    assert db.query(Pet).count() == pet_count
+    assert medical is not None
+    assert new_customer is not None
+    assert new_customer.phone == "13800001014"
+    assert medical.customer_id == new_customer.id
+    assert medical.customer_id != first_customer_id
+    assert db.get(Customer, first_customer_id) is not None
+    db.close()
+    client.__exit__(None, None, None)
+
+
 def test_adoption_migration_failure_is_not_swallowed():
     src = inspect.getsource(_migrate_adoption_tables)
     assert "migration skipped" not in src
@@ -636,6 +718,7 @@ if __name__ == "__main__":
         test_signature_must_be_png_and_leaves_no_file,
         test_phone_must_be_mainland_mobile,
         test_undo_adoption_keeps_records_and_can_republish,
+        test_readopt_reuses_medical_pet_for_new_customer,
         test_adoption_migration_failure_is_not_swallowed,
     ]
     failed = 0
