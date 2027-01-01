@@ -64,6 +64,14 @@ def normalize_phone(phone: str) -> str:
     return re.sub(r"\D", "", phone or "")[:20]
 
 
+def is_cn_mobile(phone: str) -> bool:
+    digits = normalize_phone(phone)
+    return bool(re.fullmatch(r"1\d{10}", digits))
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
 def html_to_text(raw: str) -> str:
     text = raw or ""
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
@@ -204,6 +212,8 @@ def save_signature_png(data_url: str, pet_id: int) -> str:
         raise AdoptionError("请手写签名")
     if len(blob) > 2 * 1024 * 1024:
         raise AdoptionError("签名图片过大")
+    if not blob.startswith(PNG_MAGIC):
+        raise AdoptionError("签名必须是 PNG 图片")
     ADOPTION_DIR.mkdir(parents=True, exist_ok=True)
     dest = ADOPTION_DIR / f"sign_{pet_id}_{int(datetime.utcnow().timestamp() * 1000)}.png"
     dest.write_bytes(blob)
@@ -307,8 +317,8 @@ def complete_adoption(
     id_number = (adopter_id_number or "").strip()[:40]
     if not name:
         raise AdoptionError("请填写领养人姓名")
-    if not phone or len(normalize_phone(phone)) < 7:
-        raise AdoptionError("请填写有效电话")
+    if not is_cn_mobile(phone):
+        raise AdoptionError("请填写 11 位中国大陆手机号")
     if channel == "online" and not signature_path:
         raise AdoptionError("请手写签名")
     if channel == "paper" and not agreement_path:
@@ -349,6 +359,19 @@ def complete_adoption(
     except Exception:
         db.rollback()
         raise
+
+
+def undo_adoption(db: Session, pet_id: int) -> AdoptionPet:
+    pet = db.get(AdoptionPet, pet_id)
+    if not pet:
+        raise AdoptionError("动物不存在", 404)
+    if pet.status != "adopted":
+        raise AdoptionError("只有已领养的动物可以撤销")
+    pet.status = "paused"
+    pet.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(pet)
+    return pet
 
 
 def ordered_pets(db: Session) -> list[AdoptionPet]:

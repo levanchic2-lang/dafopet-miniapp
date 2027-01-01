@@ -39508,11 +39508,17 @@ async def api_adoption_detail(pet_id: int, db: Session = Depends(get_db)):
     return payload
 
 
-@app.get("/api/adoption/{pet_id}/image/{n}")
-async def api_adoption_image(pet_id: int, n: int, db: Session = Depends(get_db)):
-    pet = db.get(AdoptionPet, pet_id)
+def _adoption_media_or_404(request: Request, pet: AdoptionPet | None) -> AdoptionPet:
     if not pet:
         raise HTTPException(404)
+    if pet.status == "paused" and not _admin_ok(request):
+        raise HTTPException(404)
+    return pet
+
+
+@app.get("/api/adoption/{pet_id}/image/{n}")
+async def api_adoption_image(pet_id: int, n: int, request: Request, db: Session = Depends(get_db)):
+    pet = _adoption_media_or_404(request, db.get(AdoptionPet, pet_id))
     path = pet.image_path(n)
     if not path or not Path(path).exists():
         raise HTTPException(404)
@@ -39521,12 +39527,152 @@ async def api_adoption_image(pet_id: int, n: int, db: Session = Depends(get_db))
 
 
 @app.get("/api/adoption/{pet_id}/video")
-async def api_adoption_video(pet_id: int, db: Session = Depends(get_db)):
-    pet = db.get(AdoptionPet, pet_id)
-    if not pet or not pet.video_path or not Path(pet.video_path).exists():
+async def api_adoption_video(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    pet = _adoption_media_or_404(request, db.get(AdoptionPet, pet_id))
+    if not pet.video_path or not Path(pet.video_path).exists():
         raise HTTPException(404)
     from fastapi.responses import FileResponse
     return FileResponse(pet.video_path)
+
+
+_ADOPT_SMS_PURPOSE = "adoption_sign"
+_ADOPT_SMS_SENT_MESSAGE = "验证码已发送，请注意查收。"
+
+
+def _adoption_sms_rate_limit(db: Session, phone: str, ip: str) -> dict | None:
+    now = _bind_now()
+    latest = (
+        db.query(SmsVerificationCode)
+        .filter(
+            SmsVerificationCode.phone == phone,
+            SmsVerificationCode.purpose == _ADOPT_SMS_PURPOSE,
+        )
+        .order_by(SmsVerificationCode.id.desc())
+        .first()
+    )
+    if latest and latest.created_at and now - latest.created_at < _BIND_COOLDOWN:
+        wait = max(1, int((_BIND_COOLDOWN - (now - latest.created_at)).total_seconds() + 0.999))
+        return {"ok": False, "error": f"请 {wait} 秒后再获取"}
+    phone_count = (
+        db.query(SmsVerificationCode)
+        .filter(
+            SmsVerificationCode.phone == phone,
+            SmsVerificationCode.purpose == _ADOPT_SMS_PURPOSE,
+            SmsVerificationCode.created_at >= now - _BIND_PHONE_WINDOW,
+        )
+        .count()
+    )
+    if phone_count >= _BIND_PHONE_LIMIT:
+        return {"ok": False, "error": "该手机号获取验证码过于频繁，请稍后再试"}
+    ip_count = (
+        db.query(SmsVerificationCode)
+        .filter(
+            SmsVerificationCode.client_ip == ip,
+            SmsVerificationCode.purpose == _ADOPT_SMS_PURPOSE,
+            SmsVerificationCode.created_at >= now - _BIND_IP_WINDOW,
+        )
+        .count()
+    )
+    if ip_count >= _BIND_IP_LIMIT:
+        return {"ok": False, "error": "获取验证码过于频繁，请稍后再试"}
+    return None
+
+
+def _record_adoption_sms(
+    db: Session, phone: str, ip: str, *, code_hash: str = "", used: bool = True,
+) -> None:
+    now = _bind_now()
+    if code_hash and not used:
+        (
+            db.query(SmsVerificationCode)
+            .filter(
+                SmsVerificationCode.phone == phone,
+                SmsVerificationCode.purpose == _ADOPT_SMS_PURPOSE,
+                SmsVerificationCode.used == False,  # noqa: E712
+                SmsVerificationCode.code_hash != "",
+            )
+            .update({SmsVerificationCode.used: True}, synchronize_session=False)
+        )
+    db.add(SmsVerificationCode(
+        phone=phone,
+        purpose=_ADOPT_SMS_PURPOSE,
+        code_hash=code_hash,
+        expires_at=now + _BIND_CODE_TTL,
+        attempt_count=0,
+        used=used,
+        client_ip=(ip or "")[:80],
+        created_at=now,
+    ))
+    db.commit()
+
+
+def _verify_adoption_sms(db: Session, phone: str, code: str) -> str | None:
+    """校验领养签署验证码。通过则作废该码；失败返回错误文案。"""
+    row = (
+        db.query(SmsVerificationCode)
+        .filter(
+            SmsVerificationCode.phone == phone,
+            SmsVerificationCode.purpose == _ADOPT_SMS_PURPOSE,
+            SmsVerificationCode.used == False,  # noqa: E712
+            SmsVerificationCode.code_hash != "",
+        )
+        .order_by(SmsVerificationCode.id.desc())
+        .first()
+    )
+    invalid = "验证码不正确或已失效"
+    if row is None:
+        return invalid
+    now = _bind_now()
+    if row.expires_at is None or row.expires_at <= now or int(row.attempt_count or 0) >= _BIND_MAX_ATTEMPTS:
+        row.used = True
+        db.commit()
+        return "验证码已失效，请重新获取"
+    if not secrets.compare_digest(_bind_code_hash(phone, code), row.code_hash or ""):
+        row.attempt_count = int(row.attempt_count or 0) + 1
+        if row.attempt_count >= _BIND_MAX_ATTEMPTS:
+            row.used = True
+        db.commit()
+        if row.used:
+            return "验证码已失效，请重新获取"
+        return invalid
+    row.used = True
+    db.commit()
+    return None
+
+
+@app.post("/api/adoption/{pet_id}/sign/send-code")
+async def api_adoption_sign_send_code(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    pet = db.get(AdoptionPet, pet_id)
+    if not pet:
+        raise HTTPException(404, "动物不存在")
+    if pet.status == "adopted":
+        raise HTTPException(409, "该动物已被领养")
+    if pet.status != "available":
+        raise HTTPException(409, "该动物暂不可签署领养")
+    tpl = adoption_svc.ensure_template(db)
+    if not adoption_svc.template_is_ready(tpl):
+        raise HTTPException(409, "领养协议仍是草稿或尚未确认，暂不能正式签署")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    phone = adoption_svc.normalize_phone(str(body.get("phone") or ""))
+    if not adoption_svc.is_cn_mobile(phone):
+        return {"ok": False, "error": "请填写 11 位中国大陆手机号"}
+    ip = client_ip(request)
+    limited = _adoption_sms_rate_limit(db, phone, ip)
+    if limited:
+        return limited
+    code = _new_bind_code()
+    sent, err = _send_binding_sms(phone, code)
+    if not sent:
+        _binding_log_failure(phone, err, code)
+        _record_adoption_sms(db, phone, ip, used=True)
+        return {"ok": False, "error": "短信发送失败，请稍后再试"}
+    _record_adoption_sms(db, phone, ip, code_hash=_bind_code_hash(phone, code), used=False)
+    return {"ok": True, "message": _ADOPT_SMS_SENT_MESSAGE}
 
 
 @app.post("/api/adoption/{pet_id}/sign")
@@ -39541,13 +39687,22 @@ async def api_adoption_sign(pet_id: int, payload: dict = Body(...), db: Session 
     tpl = adoption_svc.ensure_template(db)
     if not adoption_svc.template_is_ready(tpl):
         raise HTTPException(409, "领养协议仍是草稿或尚未确认，暂不能正式签署")
+    phone = adoption_svc.normalize_phone(str(payload.get("phone") or ""))
+    if not adoption_svc.is_cn_mobile(phone):
+        raise HTTPException(400, "请填写 11 位中国大陆手机号")
+    sms_code = str(payload.get("sms_code") or payload.get("code") or "").strip()
+    if not sms_code:
+        raise HTTPException(400, "请先验证手机号")
+    sms_error = _verify_adoption_sms(db, phone, sms_code)
+    if sms_error:
+        raise HTTPException(400, sms_error)
     try:
         signature_path = adoption_svc.save_signature_png(str(payload.get("signature") or ""), pet_id)
         adopted = adoption_svc.complete_adoption(
             db,
             pet_id,
             adopter_name=str(payload.get("name") or ""),
-            adopter_phone=str(payload.get("phone") or ""),
+            adopter_phone=phone,
             adopter_address=str(payload.get("address") or ""),
             adopter_id_number=str(payload.get("id_number") or ""),
             channel="online",
@@ -39774,6 +39929,24 @@ async def admin_adoption_mark_adopted(pet_id: int, request: Request, db: Session
     except adoption_svc.AdoptionError as exc:
         return RedirectResponse(f"/admin/adoption/{pet_id}?err=" + quote(exc.message), status_code=303)
     return RedirectResponse(f"/admin/adoption/{pet_id}?msg=已补录为已领养，并完成建档", status_code=303)
+
+
+@app.post("/admin/adoption/{pet_id}/undo-adopt")
+async def admin_adoption_undo(pet_id: int, request: Request, db: Session = Depends(get_db),
+    csrf_token: str = Form(""), confirm_undo: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    if confirm_undo != "yes":
+        return RedirectResponse(f"/admin/adoption/{pet_id}?err=" + quote("撤销已领养需要确认"), status_code=303)
+    try:
+        adoption_svc.undo_adoption(db, pet_id)
+    except adoption_svc.AdoptionError as exc:
+        return RedirectResponse(f"/admin/adoption/{pet_id}?err=" + quote(exc.message), status_code=303)
+    return RedirectResponse(
+        f"/admin/adoption/{pet_id}?msg=" + quote("已撤销已领养，动物回到暂不公开。客户档案、宠物档案和原签署记录均保留。"),
+        status_code=303,
+    )
 
 
 @app.post("/admin/adoption/{pet_id}/delete")

@@ -6,13 +6,18 @@ Page({
     agreement: null,
     name: "",
     phone: "",
+    smsCode: "",
     address: "",
     idNumber: "",
     error: "",
     submitting: false,
+    sending: false,
+    cooldown: 0,
     signed: false,
     done: false,
   },
+
+  _timer: null,
 
   onLoad(options) {
     const id = parseInt((options && options.id) || "0", 10);
@@ -49,9 +54,48 @@ Page({
   },
 
   onName(e) { this.setData({ name: e.detail.value }); },
-  onPhone(e) { this.setData({ phone: e.detail.value }); },
+  onPhone(e) { this.setData({ phone: (e.detail.value || "").trim() }); },
+  onSmsCode(e) { this.setData({ smsCode: (e.detail.value || "").trim() }); },
   onAddress(e) { this.setData({ address: e.detail.value }); },
   onIdNumber(e) { this.setData({ idNumber: e.detail.value }); },
+
+  startCooldown() {
+    this.setData({ cooldown: 60 });
+    this._timer = setInterval(() => {
+      const next = this.data.cooldown - 1;
+      if (next <= 0) {
+        clearInterval(this._timer);
+        this._timer = null;
+        this.setData({ cooldown: 0 });
+      } else {
+        this.setData({ cooldown: next });
+      }
+    }, 1000);
+  },
+  onUnload() {
+    if (this._timer) clearInterval(this._timer);
+  },
+
+  onSendCode() {
+    const phone = (this.data.phone || "").trim();
+    if (!/^1\d{10}$/.test(phone)) {
+      this.setData({ error: "请填写 11 位中国大陆手机号" });
+      return;
+    }
+    this.setData({ sending: true, error: "" });
+    postJson("/api/adoption/" + this.petId + "/sign/send-code", { phone }).then((res) => {
+      this.setData({ sending: false });
+      if (!res || res.ok === false) {
+        this.setData({ error: (res && res.error) || "验证码发送失败" });
+        return;
+      }
+      wx.showToast({ title: "请查收短信", icon: "success" });
+      this.startCooldown();
+    }).catch((err) => {
+      const detail = (err && (err.detail || err.message)) || "验证码发送失败";
+      this.setData({ sending: false, error: typeof detail === "string" ? detail : "验证码发送失败" });
+    });
+  },
 
   onTouchStart(e) {
     if (!this.ctx) return;
@@ -95,12 +139,17 @@ Page({
     }
     const name = (this.data.name || "").trim();
     const phone = (this.data.phone || "").trim();
+    const smsCode = (this.data.smsCode || "").trim();
     if (!name) {
       this.setData({ error: "请填写领养人姓名" });
       return;
     }
-    if (!phone) {
-      this.setData({ error: "请填写电话" });
+    if (!/^1\d{10}$/.test(phone)) {
+      this.setData({ error: "请填写 11 位中国大陆手机号" });
+      return;
+    }
+    if (!/^\d{6}$/.test(smsCode)) {
+      this.setData({ error: "请填写短信验证码" });
       return;
     }
     if (!this.hasStroke) {
@@ -118,6 +167,7 @@ Page({
             postJson("/api/adoption/" + this.petId + "/sign", {
               name,
               phone,
+              sms_code: smsCode,
               address: (this.data.address || "").trim(),
               id_number: (this.data.idNumber || "").trim(),
               signature: fileRes.data,

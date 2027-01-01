@@ -86,6 +86,7 @@ def init_db():
         Base.metadata.create_all(bind=engine)
         _migrate_adoption_tables()
         _try_sqlite_migrations()
+        _assert_adoption_schema()
         _backfill_customer_lifetime_spend()
         _heal_sales_order_payment_statuses()
         _seed_data()
@@ -339,11 +340,10 @@ def _migrate_adoption_tables() -> None:
     """领养表只加列、只建新表，避免被前面其它迁移异常提前中断。"""
     if not settings.database_url.startswith("sqlite"):
         return
-    try:
-        with engine.begin() as conn:
+    with engine.begin() as conn:
             tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
             if "adoption_pets" not in tables:
-                return
+                raise RuntimeError("领养迁移失败：adoption_pets 表不存在")
             adopt_cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
             adopt_alters = [
                 ("sterilized", "ALTER TABLE adoption_pets ADD COLUMN sterilized VARCHAR(20) DEFAULT 'unknown'"),
@@ -398,8 +398,38 @@ def _migrate_adoption_tables() -> None:
                         ),
                     },
                 )
-    except Exception as exc:
-        print(f"[adoption] migration skipped: {exc}")
+            adopt_cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
+            missing = [col for col, _sql in adopt_alters if col not in adopt_cols]
+            if missing:
+                raise RuntimeError("领养迁移失败，缺少列：" + ",".join(missing))
+            tpl_tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
+            if "adoption_agreement_templates" not in tpl_tables:
+                raise RuntimeError("领养迁移失败：adoption_agreement_templates 表不存在")
+
+
+_ADOPTION_REQUIRED_COLUMNS = (
+    "sterilized", "vaccinated", "dewormed",
+    "image3_path", "image4_path", "image5_path", "image6_path",
+    "adopter_name", "adopter_phone", "adopter_address", "adopter_id_number",
+    "adopted_at", "adoption_channel", "signature_path", "signed_agreement_text",
+    "customer_id", "medical_pet_id",
+)
+
+
+def _assert_adoption_schema() -> None:
+    """启动后必须具备领养闭环列。缺列时直接失败，避免页面报错却看不出原因。"""
+    if not settings.database_url.startswith("sqlite"):
+        return
+    with engine.connect() as conn:
+        tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
+        if "adoption_pets" not in tables:
+            raise RuntimeError("领养迁移失败：adoption_pets 表不存在")
+        cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
+        missing = [col for col in _ADOPTION_REQUIRED_COLUMNS if col not in cols]
+        if missing:
+            raise RuntimeError("领养迁移失败，缺少列：" + ",".join(missing))
+        if "adoption_agreement_templates" not in tables:
+            raise RuntimeError("领养迁移失败：adoption_agreement_templates 表不存在")
 
 
 def _try_sqlite_migrations() -> None:
