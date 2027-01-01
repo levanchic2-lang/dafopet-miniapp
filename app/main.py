@@ -39488,14 +39488,13 @@ async def api_adoption_list(db: Session = Depends(get_db)):
 @app.get("/api/adoption/agreement")
 async def api_adoption_agreement(db: Session = Depends(get_db)):
     tpl = adoption_svc.ensure_template(db)
-    ready = adoption_svc.template_is_ready(tpl)
     return {
         "title": tpl.title or "领养协议",
         "body_text": tpl.body_text or "",
         "status": tpl.status or "draft",
-        "ready": ready,
+        "ready": False,
         "draft_mark": adoption_svc.DRAFT_MARK,
-        "message": "" if ready else "领养协议仍是草稿或尚未确认，暂不能正式签署。",
+        "message": "线上签署已关闭，请到院签署纸质领养协议。",
     }
 
 
@@ -39503,8 +39502,7 @@ async def api_adoption_agreement(db: Session = Depends(get_db)):
 async def api_adoption_detail(pet_id: int, db: Session = Depends(get_db)):
     pet = _public_adoption_or_404(db.get(AdoptionPet, pet_id))
     payload = adoption_svc.public_pet_payload(pet)
-    tpl = adoption_svc.ensure_template(db)
-    payload["agreement_ready"] = adoption_svc.template_is_ready(tpl) and pet.status == "available"
+    payload["agreement_ready"] = False
     return payload
 
 
@@ -39640,39 +39638,15 @@ def _verify_adoption_sms(db: Session, phone: str, code: str) -> str | None:
     return None
 
 
+_ONLINE_SIGN_CLOSED = "线上签署已关闭，请到院签署纸质领养协议"
+
+
 @app.post("/api/adoption/{pet_id}/sign/send-code")
 async def api_adoption_sign_send_code(pet_id: int, request: Request, db: Session = Depends(get_db)):
     pet = db.get(AdoptionPet, pet_id)
     if not pet:
         raise HTTPException(404, "动物不存在")
-    if pet.status == "adopted":
-        raise HTTPException(409, "该动物已被领养")
-    if pet.status != "available":
-        raise HTTPException(409, "该动物暂不可签署领养")
-    tpl = adoption_svc.ensure_template(db)
-    if not adoption_svc.template_is_ready(tpl):
-        raise HTTPException(409, "领养协议仍是草稿或尚未确认，暂不能正式签署")
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    phone = adoption_svc.normalize_phone(str(body.get("phone") or ""))
-    if not adoption_svc.is_cn_mobile(phone):
-        return {"ok": False, "error": "请填写 11 位中国大陆手机号"}
-    ip = client_ip(request)
-    limited = _adoption_sms_rate_limit(db, phone, ip)
-    if limited:
-        return limited
-    code = _new_bind_code()
-    sent, err = _send_binding_sms(phone, code)
-    if not sent:
-        _binding_log_failure(phone, err, code)
-        _record_adoption_sms(db, phone, ip, used=True)
-        return {"ok": False, "error": "短信发送失败，请稍后再试"}
-    _record_adoption_sms(db, phone, ip, code_hash=_bind_code_hash(phone, code), used=False)
-    return {"ok": True, "message": _ADOPT_SMS_SENT_MESSAGE}
+    raise HTTPException(409, _ONLINE_SIGN_CLOSED)
 
 
 @app.post("/api/adoption/{pet_id}/sign")
@@ -39680,47 +39654,7 @@ async def api_adoption_sign(pet_id: int, payload: dict = Body(...), db: Session 
     pet = db.get(AdoptionPet, pet_id)
     if not pet:
         raise HTTPException(404, "动物不存在")
-    if pet.status == "adopted":
-        raise HTTPException(409, "该动物已被领养")
-    if pet.status != "available":
-        raise HTTPException(409, "该动物暂不可签署领养")
-    tpl = adoption_svc.ensure_template(db)
-    if not adoption_svc.template_is_ready(tpl):
-        raise HTTPException(409, "领养协议仍是草稿或尚未确认，暂不能正式签署")
-    phone = adoption_svc.normalize_phone(str(payload.get("phone") or ""))
-    if not adoption_svc.is_cn_mobile(phone):
-        raise HTTPException(400, "请填写 11 位中国大陆手机号")
-    sms_code = str(payload.get("sms_code") or payload.get("code") or "").strip()
-    if not sms_code:
-        raise HTTPException(400, "请先验证手机号")
-    try:
-        adoption_svc.decode_signature_png(str(payload.get("signature") or ""))
-    except adoption_svc.AdoptionError as exc:
-        raise _adoption_http(exc) from exc
-    sms_error = _verify_adoption_sms(db, phone, sms_code)
-    if sms_error:
-        raise HTTPException(400, sms_error)
-    try:
-        signature_path = adoption_svc.save_signature_png(str(payload.get("signature") or ""), pet_id)
-        adopted = adoption_svc.complete_adoption(
-            db,
-            pet_id,
-            adopter_name=str(payload.get("name") or ""),
-            adopter_phone=phone,
-            adopter_address=str(payload.get("address") or ""),
-            adopter_id_number=str(payload.get("id_number") or ""),
-            channel="online",
-            signature_path=signature_path,
-            signed_agreement_text=tpl.body_text or "",
-        )
-    except adoption_svc.AdoptionError as exc:
-        raise _adoption_http(exc) from exc
-    return {
-        "ok": True,
-        "status": adopted.status,
-        "status_zh": "已领养",
-        "message": "签署成功，该动物已标记为已领养",
-    }
+    raise HTTPException(409, _ONLINE_SIGN_CLOSED)
 
 
 # 后台管理
@@ -39733,7 +39667,7 @@ async def admin_adoption_list(request: Request, db: Session = Depends(get_db)):
         "pets": pets,
         "status_zh": adoption_svc.ADOPTION_STATUS_ZH,
         "csrf_token": _get_csrf_token(request),
-        "agreement_ready": adoption_svc.template_is_ready(tpl),
+        "agreement_ready": True,
         "agreement_status": tpl.status,
         "msg": request.query_params.get("msg"),
         "err": request.query_params.get("err"),
@@ -39743,15 +39677,8 @@ async def admin_adoption_list(request: Request, db: Session = Depends(get_db)):
 @app.get("/admin/adoption/template", response_class=HTMLResponse)
 async def admin_adoption_template_form(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
-    tpl = adoption_svc.ensure_template(db)
-    return templates.TemplateResponse(request, "uk/adoption_template.html", {
-        "tpl": tpl,
-        "ready": adoption_svc.template_is_ready(tpl),
-        "draft_mark": adoption_svc.DRAFT_MARK,
-        "csrf_token": _get_csrf_token(request),
-        "msg": request.query_params.get("msg"),
-        "err": request.query_params.get("err"),
-    })
+    adoption_svc.ensure_template(db)
+    return RedirectResponse("/admin/adoption", status_code=303)
 
 
 @app.post("/admin/adoption/template")

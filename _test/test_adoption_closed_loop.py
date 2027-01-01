@@ -1,16 +1,14 @@
-"""领养管理闭环：新增入口、暂不公开、签署建档、重复签署、草稿协议、多图。
+"""领养管理：纸质协议上传建档，小程序不再线上签署。
 
 使用独立 sqlite，不含真实客户信息。
 """
 
-import base64
 import inspect
 import io
 import os
 import re
 import sys
 import tempfile
-from datetime import timedelta
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -28,11 +26,9 @@ os.environ["SESSION_HTTPS_ONLY"] = "0"
 from fastapi.testclient import TestClient
 from passlib.hash import bcrypt
 
-import app.main as main_module
 from app.database import SessionLocal, _assert_adoption_schema, _migrate_adoption_tables, init_db
 from app.main import app
-from app.models import AdminUser, AdoptionAgreementTemplate, AdoptionPet, Customer, Pet, SmsVerificationCode
-from app.services.adoption import DRAFT_MARK, DRAFT_TEMPLATE_BODY, save_signature_png
+from app.models import AdminUser, AdoptionAgreementTemplate, AdoptionPet, Customer, Pet
 
 
 init_db()
@@ -64,49 +60,10 @@ def jpeg_bytes(color=(80, 90, 100)) -> bytes:
     return buf.getvalue()
 
 
-def png_signature() -> str:
-    buf = io.BytesIO()
-    Image.new("RGB", (120, 40), (20, 20, 20)).save(buf, "PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-SENT = {"code": "", "phone": ""}
-
-
-def _fake_sms(phone: str, code: str):
-    SENT["code"] = code
-    SENT["phone"] = phone
-    return True, ""
-
-
-main_module._send_binding_sms = _fake_sms
-
-
 def public_client() -> TestClient:
     client = TestClient(app, base_url="https://testserver", follow_redirects=False)
     client.__enter__()
     return client
-
-
-def send_sign_code(client: TestClient, pet_id: int, phone: str) -> str:
-    resp = client.post(f"/api/adoption/{pet_id}/sign/send-code", json={"phone": phone})
-    assert resp.status_code == 200, resp.text
-    assert resp.json().get("ok") is True, resp.text
-    assert SENT["phone"] == phone
-    assert SENT["code"]
-    return SENT["code"]
-
-
-def sign_online(client: TestClient, pet_id: int, *, name: str, phone: str, **extra):
-    code = send_sign_code(client, pet_id, phone)
-    payload = {
-        "name": name,
-        "phone": phone,
-        "sms_code": code,
-        "signature": png_signature(),
-    }
-    payload.update(extra)
-    return client.post(f"/api/adoption/{pet_id}/sign", json=payload)
 
 
 def create_pet(client: TestClient, *, name: str, status: str = "available", images: int = 1) -> int:
@@ -141,21 +98,20 @@ def create_pet(client: TestClient, *, name: str, status: str = "available", imag
         db.close()
 
 
-def confirm_template(client: TestClient) -> None:
-    page = client.get("/admin/adoption/template")
-    token = csrf(page.text)
-    save = client.post("/admin/adoption/template", data={
-        "csrf_token": token,
-        "title": "领养协议",
-        "body_text": "测试用领养协议正文，仅用于自动化测试，非正式法律文本。",
-    })
-    assert save.status_code == 303
-    page = client.get("/admin/adoption/template")
-    confirm = client.post("/admin/adoption/template/confirm", data={"csrf_token": csrf(page.text)})
-    assert confirm.status_code == 303
-    api = client.get("/api/adoption/agreement")
-    assert api.status_code == 200
-    assert api.json()["ready"] is True
+def adopt_paper(client: TestClient, pet_id: int, *, name: str, phone: str, address: str = ""):
+    page = client.get(f"/admin/adoption/{pet_id}")
+    assert page.status_code == 200
+    assert "线下已签协议补录" in page.text or "已签署协议" in page.text
+    return client.post(
+        f"/admin/adoption/{pet_id}/adopt",
+        data={
+            "csrf_token": csrf(page.text),
+            "adopter_name": name,
+            "adopter_phone": phone,
+            "adopter_address": address,
+        },
+        files={"agreement": ("agree.pdf", b"%PDF-1.4 paper-adoption", "application/pdf")},
+    )
 
 
 db = SessionLocal()
@@ -178,6 +134,8 @@ def test_add_entry_visible_with_and_without_records():
     assert "新增动物" in html
     assert 'href="/admin/adoption/new"' in html
     assert "图像识别结论仅供辅助参考" not in html
+    assert "领养协议模板" not in html
+    assert "客户暂时不能在小程序正式签署" not in html
     create_pet(client, name="入口猫", status="paused")
     listed = client.get("/admin/adoption")
     assert listed.status_code == 200
@@ -189,7 +147,20 @@ def test_add_entry_visible_with_and_without_records():
     client.__exit__(None, None, None)
 
 
-def test_paused_hidden_from_public_list_and_cannot_sign():
+def test_template_entry_hidden_but_data_kept():
+    client = login()
+    page = client.get("/admin/adoption/template")
+    assert page.status_code == 303
+    assert page.headers.get("location") == "/admin/adoption"
+    db = SessionLocal()
+    tpl = db.query(AdoptionAgreementTemplate).first()
+    assert tpl is not None
+    assert tpl.body_text
+    db.close()
+    client.__exit__(None, None, None)
+
+
+def test_paused_hidden_from_public_list_and_online_sign_closed():
     client = login()
     pet_id = create_pet(client, name="隐身猫", status="paused")
     public = client.get("/api/adoption")
@@ -201,42 +172,21 @@ def test_paused_hidden_from_public_list_and_cannot_sign():
     sign = client.post(f"/api/adoption/{pet_id}/sign", json={
         "name": "测试领养人甲",
         "phone": "13800001001",
-        "signature": png_signature(),
-    })
-    assert sign.status_code in {404, 409}
-    client.__exit__(None, None, None)
-
-
-def test_draft_template_cannot_sign():
-    client = login()
-    db = SessionLocal()
-    tpl = db.query(AdoptionAgreementTemplate).first()
-    tpl.body_text = DRAFT_TEMPLATE_BODY
-    tpl.status = "draft"
-    db.commit()
-    db.close()
-    pet_id = create_pet(client, name="草稿猫", status="available")
-    agreement = client.get("/api/adoption/agreement")
-    assert agreement.json()["ready"] is False
-    assert DRAFT_MARK in agreement.json()["body_text"]
-    sign = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人乙",
-        "phone": "13800001002",
-        "address": "测试地址",
-        "signature": png_signature(),
+        "signature": "cG5n",
     })
     assert sign.status_code == 409
+    assert "线上签署已关闭" in sign.text
     db = SessionLocal()
     pet = db.get(AdoptionPet, pet_id)
-    assert pet.status == "available"
+    assert pet.status == "paused"
+    assert pet.customer_id is None
     db.close()
     client.__exit__(None, None, None)
 
 
-def test_sign_success_archives_customer_and_blocks_repeat():
+def test_online_sign_cannot_adopt_or_archive():
     client = login()
-    confirm_template(client)
-    pet_id = create_pet(client, name="闭环猫", status="available", images=3)
+    pet_id = create_pet(client, name="线上关闭猫", status="available", images=3)
     public = client.get("/api/adoption")
     assert pet_id in [row["id"] for row in public.json()]
     detail = client.get(f"/api/adoption/{pet_id}")
@@ -246,27 +196,62 @@ def test_sign_success_archives_customer_and_blocks_repeat():
     assert body["vaccinated"] == "yes"
     assert body["dewormed"] == "no"
     assert 3 in body["image_indexes"]
+    assert body["agreement_ready"] is False
     img3 = client.get(f"/api/adoption/{pet_id}/image/3")
     assert img3.status_code == 200
     assert "adopter_name" not in body
     assert "adopter_phone" not in body
 
-    first = sign_online(
-        client, pet_id, name="测试领养人丙", phone="13800001003", address="测试路1号",
-    )
-    assert first.status_code == 200, first.text
-    assert first.json()["status"] == "adopted"
+    agreement = client.get("/api/adoption/agreement")
+    assert agreement.status_code == 200
+    assert agreement.json()["ready"] is False
+    assert "线上签署已关闭" in agreement.json()["message"]
+
+    before_customers = SessionLocal().query(Customer).count()
+    before_pets = SessionLocal().query(Pet).count()
+    send = client.post(f"/api/adoption/{pet_id}/sign/send-code", json={"phone": "13800001003"})
+    assert send.status_code == 409
+    sign = client.post(f"/api/adoption/{pet_id}/sign", json={
+        "name": "测试领养人丙",
+        "phone": "13800001003",
+        "sms_code": "123456",
+        "address": "测试路1号",
+        "signature": "cG5n",
+    })
+    assert sign.status_code == 409
+    assert "线上签署已关闭" in sign.text
+
+    db = SessionLocal()
+    pet = db.get(AdoptionPet, pet_id)
+    assert pet.status == "available"
+    assert pet.customer_id is None
+    assert pet.medical_pet_id is None
+    assert db.query(Customer).count() == before_customers
+    assert db.query(Pet).count() == before_pets
+    db.close()
+    client.__exit__(None, None, None)
+
+
+def test_paper_upload_marks_adopted_and_archives():
+    client = login()
+    pet_id = create_pet(client, name="纸质猫", status="available")
+    resp = adopt_paper(client, pet_id, name="测试领养人丙", phone="13800001003", address="测试路1号")
+    assert resp.status_code == 303, resp.text
+    assert "已补录为已领养" in unquote(resp.headers.get("location", ""))
 
     db = SessionLocal()
     pet = db.get(AdoptionPet, pet_id)
     assert pet.status == "adopted"
+    assert pet.adoption_channel == "paper"
+    assert pet.adoption_agreement_path
+    assert Path(pet.adoption_agreement_path).exists()
     assert pet.customer_id
     assert pet.medical_pet_id
     customer = db.get(Customer, pet.customer_id)
     medical = db.get(Pet, pet.medical_pet_id)
     assert customer.phone == "13800001003"
     assert customer.name == "测试领养人丙"
-    assert medical.name == "闭环猫"
+    assert medical.name == "纸质猫"
     assert medical.customer_id == customer.id
     assert medical.is_neutered is True
     db.close()
@@ -280,25 +265,19 @@ def test_sign_success_archives_customer_and_blocks_repeat():
     public_after = client.get("/api/adoption")
     assert pet_id not in [row["id"] for row in public_after.json()]
 
-    second = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人丁",
-        "phone": "13800001004",
-        "signature": png_signature(),
-    })
-    assert second.status_code == 409
-    assert "已被领养" in second.text
-
     admin = client.get(f"/admin/adoption/{pet_id}")
     assert admin.status_code == 200
     assert "已领养" in admin.text
     assert "测试领养人丙" in admin.text
     assert "13800001003" in admin.text
+    assert "查看补录协议" in admin.text
+    viewed = client.get(f"/admin/adoption/{pet_id}/agreement")
+    assert viewed.status_code == 200
     client.__exit__(None, None, None)
 
 
 def test_phone_match_does_not_merge_by_name():
     client = login()
-    confirm_template(client)
     db = SessionLocal()
     existing = Customer(name="同名路人", phone="13800001005", source="manual")
     other = Customer(name="测试领养人戊", phone="13800001006", source="manual")
@@ -309,8 +288,8 @@ def test_phone_match_does_not_merge_by_name():
     db.close()
 
     pet_id = create_pet(client, name="匹配猫", status="available")
-    resp = sign_online(client, pet_id, name="测试领养人戊", phone="13800001005")
-    assert resp.status_code == 200, resp.text
+    resp = adopt_paper(client, pet_id, name="测试领养人戊", phone="13800001005")
+    assert resp.status_code == 303, resp.text
     db = SessionLocal()
     pet = db.get(AdoptionPet, pet_id)
     assert pet.customer_id == existing_id
@@ -328,112 +307,6 @@ def test_more_than_two_photos():
     for n in range(1, 5):
         img = client.get(f"/api/adoption/{pet_id}/image/{n}")
         assert img.status_code == 200, n
-    client.__exit__(None, None, None)
-
-
-def test_sign_requires_sms_and_does_not_archive_on_failure():
-    client = login()
-    confirm_template(client)
-    pet_id = create_pet(client, name="验证猫", status="available")
-    before_customers = SessionLocal().query(Customer).count()
-    missing = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人己",
-        "phone": "13800001007",
-        "signature": png_signature(),
-    })
-    assert missing.status_code == 400
-    wrong = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人己",
-        "phone": "13800001007",
-        "sms_code": "000000",
-        "signature": png_signature(),
-    })
-    assert wrong.status_code == 400
-    db = SessionLocal()
-    pet = db.get(AdoptionPet, pet_id)
-    assert pet.status == "available"
-    assert pet.customer_id is None
-    assert pet.medical_pet_id is None
-    assert db.query(Customer).count() == before_customers
-    db.close()
-
-    code = send_sign_code(client, pet_id, "13800001007")
-    other_phone = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人己",
-        "phone": "13800001008",
-        "sms_code": code,
-        "signature": png_signature(),
-    })
-    assert other_phone.status_code == 400
-    db = SessionLocal()
-    pet = db.get(AdoptionPet, pet_id)
-    assert pet.status == "available"
-    assert pet.customer_id is None
-    db.close()
-
-    ok = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人己",
-        "phone": "13800001007",
-        "sms_code": code,
-        "signature": png_signature(),
-    })
-    assert ok.status_code == 200, ok.text
-    replay = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人己",
-        "phone": "13800001007",
-        "sms_code": code,
-        "signature": png_signature(),
-    })
-    assert replay.status_code == 409
-    client.__exit__(None, None, None)
-
-
-def test_sms_code_expires_and_cannot_reuse_binding_code():
-    client = login()
-    confirm_template(client)
-    pet_id = create_pet(client, name="过期猫", status="available")
-    code = send_sign_code(client, pet_id, "13800001009")
-    db = SessionLocal()
-    row = (
-        db.query(SmsVerificationCode)
-        .filter(
-            SmsVerificationCode.phone == "13800001009",
-            SmsVerificationCode.purpose == "adoption_sign",
-            SmsVerificationCode.used == False,  # noqa: E712
-        )
-        .one()
-    )
-    row.expires_at = row.expires_at - timedelta(minutes=10)
-    db.commit()
-    db.close()
-    expired = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人庚",
-        "phone": "13800001009",
-        "sms_code": code,
-        "signature": png_signature(),
-    })
-    assert expired.status_code == 400
-    db = SessionLocal()
-    assert db.get(AdoptionPet, pet_id).status == "available"
-    db.close()
-
-    db = SessionLocal()
-    db.add(Customer(name="绑定客户", phone="13800001010", source="manual"))
-    db.commit()
-    db.close()
-    bind = client.post("/api/customer-binding/send-code", json={"phone": "13800001010"})
-    assert bind.status_code == 200
-    assert bind.json().get("ok") is True, bind.text
-    stolen = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人辛",
-        "phone": "13800001010",
-        "sms_code": SENT["code"],
-        "signature": png_signature(),
-    })
-    assert stolen.status_code == 400
-    db = SessionLocal()
-    assert db.get(AdoptionPet, pet_id).status == "available"
-    db.close()
     client.__exit__(None, None, None)
 
 
@@ -463,75 +336,8 @@ def test_paused_media_hidden_from_public_but_admin_can_preview():
     client.__exit__(None, None, None)
 
 
-def test_signature_must_be_png_and_leaves_no_file():
-    client = login()
-    confirm_template(client)
-    pet_id = create_pet(client, name="签名猫", status="available")
-    jpeg = base64.b64encode(jpeg_bytes()).decode("ascii")
-    before = set(Path("data/adoption").glob(f"sign_{pet_id}_*")) if Path("data/adoption").exists() else set()
-    try:
-        save_signature_png(jpeg, pet_id)
-        raise AssertionError("非 PNG 签名应被拒绝")
-    except Exception as exc:
-        assert "PNG" in str(exc)
-    code = send_sign_code(client, pet_id, "13800001011")
-    bad = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人壬",
-        "phone": "13800001011",
-        "sms_code": code,
-        "signature": jpeg,
-    })
-    assert bad.status_code == 400
-    after = set(Path("data/adoption").glob(f"sign_{pet_id}_*")) if Path("data/adoption").exists() else set()
-    assert after == before
-    db = SessionLocal()
-    pet = db.get(AdoptionPet, pet_id)
-    assert pet.status == "available"
-    assert pet.customer_id is None
-    unused = (
-        db.query(SmsVerificationCode)
-        .filter(
-            SmsVerificationCode.phone == "13800001011",
-            SmsVerificationCode.purpose == "adoption_sign",
-            SmsVerificationCode.used == False,  # noqa: E712
-        )
-        .one()
-    )
-    assert unused.attempt_count == 0
-    db.close()
-    retry = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人壬",
-        "phone": "13800001011",
-        "sms_code": code,
-        "signature": png_signature(),
-    })
-    assert retry.status_code == 200, retry.text
-    db = SessionLocal()
-    pet = db.get(AdoptionPet, pet_id)
-    assert pet.status == "adopted"
-    assert pet.customer_id
-    db.close()
-    client.__exit__(None, None, None)
-
-
 def test_phone_must_be_mainland_mobile():
     client = login()
-    confirm_template(client)
-    pet_id = create_pet(client, name="号码猫", status="available")
-    short = client.post(f"/api/adoption/{pet_id}/sign/send-code", json={"phone": "1380000"})
-    assert short.status_code == 200
-    assert short.json()["ok"] is False
-    landline = client.post(f"/api/adoption/{pet_id}/sign", json={
-        "name": "测试领养人癸",
-        "phone": "07551234567",
-        "sms_code": "123456",
-        "signature": png_signature(),
-    })
-    assert landline.status_code == 400
-    db = SessionLocal()
-    assert db.get(AdoptionPet, pet_id).status == "available"
-    db.close()
-
     paper_id = create_pet(client, name="补录猫", status="paused")
     page = client.get(f"/admin/adoption/{paper_id}")
     bad_paper = client.post(
@@ -555,18 +361,17 @@ def test_phone_must_be_mainland_mobile():
 
 def test_undo_adoption_keeps_records_and_can_republish():
     client = login()
-    confirm_template(client)
     pet_id = create_pet(client, name="纠错猫", status="available")
-    signed = sign_online(client, pet_id, name="测试领养人丑", phone="13800001012")
-    assert signed.status_code == 200, signed.text
+    signed = adopt_paper(client, pet_id, name="测试领养人丑", phone="13800001012")
+    assert signed.status_code == 303, signed.text
     db = SessionLocal()
     pet = db.get(AdoptionPet, pet_id)
     customer_id = pet.customer_id
     medical_pet_id = pet.medical_pet_id
-    signature_path = pet.signature_path
+    agreement_path = pet.adoption_agreement_path
     agreement_text = pet.signed_agreement_text
     db.close()
-    assert customer_id and medical_pet_id and signature_path
+    assert customer_id and medical_pet_id and agreement_path
 
     guest = public_client()
     denied = guest.post(f"/admin/adoption/{pet_id}/undo-adopt", data={"confirm_undo": "yes"})
@@ -594,11 +399,12 @@ def test_undo_adoption_keeps_records_and_can_republish():
     assert pet.status == "paused"
     assert pet.customer_id == customer_id
     assert pet.medical_pet_id == medical_pet_id
-    assert pet.signature_path == signature_path
+    assert pet.adoption_agreement_path == agreement_path
     assert pet.signed_agreement_text == agreement_text
     assert pet.adopter_name == "测试领养人丑"
     assert db.get(Customer, customer_id) is not None
     assert db.get(Pet, medical_pet_id) is not None
+    assert Path(agreement_path).exists()
     db.close()
 
     guest = public_client()
@@ -608,6 +414,7 @@ def test_undo_adoption_keeps_records_and_can_republish():
 
     page = client.get(f"/admin/adoption/{pet_id}")
     assert "测试领养人丑" in page.text
+    assert "查看补录协议" in page.text
     saved = client.post(
         f"/admin/adoption/{pet_id}/edit",
         data={
@@ -634,10 +441,9 @@ def test_undo_adoption_keeps_records_and_can_republish():
 
 def test_readopt_reuses_medical_pet_for_new_customer():
     client = login()
-    confirm_template(client)
     pet_id = create_pet(client, name="再领养猫", status="available")
-    first = sign_online(client, pet_id, name="测试领养人寅", phone="13800001013")
-    assert first.status_code == 200, first.text
+    first = adopt_paper(client, pet_id, name="测试领养人寅", phone="13800001013")
+    assert first.status_code == 303, first.text
     db = SessionLocal()
     adoption = db.get(AdoptionPet, pet_id)
     first_customer_id = adoption.customer_id
@@ -652,29 +458,9 @@ def test_readopt_reuses_medical_pet_for_new_customer():
         data={"csrf_token": csrf(page.text), "confirm_undo": "yes"},
     )
     assert undone.status_code == 303
-    page = client.get(f"/admin/adoption/{pet_id}")
-    saved = client.post(
-        f"/admin/adoption/{pet_id}/edit",
-        data={
-            "csrf_token": csrf(page.text),
-            "name": "再领养猫",
-            "species": "cat",
-            "breed": "田园",
-            "age_estimate": "2岁",
-            "gender": "female",
-            "personality": "亲人",
-            "health_note": "精神好",
-            "requirements": "稳定住所",
-            "sterilized": "yes",
-            "vaccinated": "yes",
-            "dewormed": "no",
-            "status": "available",
-        },
-    )
-    assert saved.status_code == 303
 
-    second = sign_online(client, pet_id, name="测试领养人卯", phone="13800001014")
-    assert second.status_code == 200, second.text
+    second = adopt_paper(client, pet_id, name="测试领养人卯", phone="13800001014")
+    assert second.status_code == 303, second.text
     db = SessionLocal()
     adoption = db.get(AdoptionPet, pet_id)
     medical = db.get(Pet, medical_pet_id)
@@ -707,15 +493,13 @@ def test_adoption_migration_failure_is_not_swallowed():
 if __name__ == "__main__":
     tests = [
         test_add_entry_visible_with_and_without_records,
-        test_paused_hidden_from_public_list_and_cannot_sign,
-        test_draft_template_cannot_sign,
-        test_sign_success_archives_customer_and_blocks_repeat,
+        test_template_entry_hidden_but_data_kept,
+        test_paused_hidden_from_public_list_and_online_sign_closed,
+        test_online_sign_cannot_adopt_or_archive,
+        test_paper_upload_marks_adopted_and_archives,
         test_phone_match_does_not_merge_by_name,
         test_more_than_two_photos,
-        test_sign_requires_sms_and_does_not_archive_on_failure,
-        test_sms_code_expires_and_cannot_reuse_binding_code,
         test_paused_media_hidden_from_public_but_admin_can_preview,
-        test_signature_must_be_png_and_leaves_no_file,
         test_phone_must_be_mainland_mobile,
         test_undo_adoption_keeps_records_and_can_republish,
         test_readopt_reuses_medical_pet_for_new_customer,
