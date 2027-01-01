@@ -84,7 +84,9 @@ def _init_db_lock():
 def init_db():
     with _init_db_lock():
         Base.metadata.create_all(bind=engine)
+        _migrate_adoption_tables()
         _try_sqlite_migrations()
+        _assert_adoption_schema()
         _backfill_customer_lifetime_spend()
         _heal_sales_order_payment_statuses()
         _seed_data()
@@ -332,6 +334,102 @@ def mark_bulk_imported_visits(conn) -> int:
         {**actor_params, **explicit_params},
     )
     return int(result.rowcount or 0)
+
+
+def _migrate_adoption_tables() -> None:
+    """领养表只加列、只建新表，避免被前面其它迁移异常提前中断。"""
+    if not settings.database_url.startswith("sqlite"):
+        return
+    with engine.begin() as conn:
+            tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
+            if "adoption_pets" not in tables:
+                raise RuntimeError("领养迁移失败：adoption_pets 表不存在")
+            adopt_cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
+            adopt_alters = [
+                ("sterilized", "ALTER TABLE adoption_pets ADD COLUMN sterilized VARCHAR(20) DEFAULT 'unknown'"),
+                ("vaccinated", "ALTER TABLE adoption_pets ADD COLUMN vaccinated VARCHAR(20) DEFAULT 'unknown'"),
+                ("dewormed", "ALTER TABLE adoption_pets ADD COLUMN dewormed VARCHAR(20) DEFAULT 'unknown'"),
+                ("image3_path", "ALTER TABLE adoption_pets ADD COLUMN image3_path VARCHAR(512) DEFAULT ''"),
+                ("image4_path", "ALTER TABLE adoption_pets ADD COLUMN image4_path VARCHAR(512) DEFAULT ''"),
+                ("image5_path", "ALTER TABLE adoption_pets ADD COLUMN image5_path VARCHAR(512) DEFAULT ''"),
+                ("image6_path", "ALTER TABLE adoption_pets ADD COLUMN image6_path VARCHAR(512) DEFAULT ''"),
+                ("adopter_name", "ALTER TABLE adoption_pets ADD COLUMN adopter_name VARCHAR(120) DEFAULT ''"),
+                ("adopter_phone", "ALTER TABLE adoption_pets ADD COLUMN adopter_phone VARCHAR(40) DEFAULT ''"),
+                ("adopter_address", "ALTER TABLE adoption_pets ADD COLUMN adopter_address VARCHAR(500) DEFAULT ''"),
+                ("adopter_id_number", "ALTER TABLE adoption_pets ADD COLUMN adopter_id_number VARCHAR(40) DEFAULT ''"),
+                ("adopted_at", "ALTER TABLE adoption_pets ADD COLUMN adopted_at DATETIME"),
+                ("adoption_channel", "ALTER TABLE adoption_pets ADD COLUMN adoption_channel VARCHAR(20) DEFAULT ''"),
+                ("signature_path", "ALTER TABLE adoption_pets ADD COLUMN signature_path VARCHAR(512) DEFAULT ''"),
+                ("signed_agreement_text", "ALTER TABLE adoption_pets ADD COLUMN signed_agreement_text TEXT DEFAULT ''"),
+                ("customer_id", "ALTER TABLE adoption_pets ADD COLUMN customer_id INTEGER"),
+                ("medical_pet_id", "ALTER TABLE adoption_pets ADD COLUMN medical_pet_id INTEGER"),
+            ]
+            for col, sql in adopt_alters:
+                if col not in adopt_cols:
+                    conn.execute(text(sql))
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS adoption_agreement_templates ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "title VARCHAR(120) DEFAULT '领养协议', "
+                "body_text TEXT DEFAULT '', "
+                "status VARCHAR(20) DEFAULT 'draft', "
+                "confirmed_at DATETIME, "
+                "confirmed_by VARCHAR(80) DEFAULT '', "
+                "updated_by VARCHAR(80) DEFAULT '', "
+                "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+                "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP"
+                ")"
+            ))
+            existing_tpl = conn.execute(text("SELECT id FROM adoption_agreement_templates LIMIT 1")).fetchone()
+            if not existing_tpl:
+                conn.execute(
+                    text(
+                        "INSERT INTO adoption_agreement_templates "
+                        "(title, body_text, status, confirmed_by, updated_by, created_at, updated_at) "
+                        "VALUES (:t, :b, 'draft', '', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                    ),
+                    {
+                        "t": "领养协议",
+                        "b": (
+                            "【草稿，待院长确认】\n\n"
+                            "本页为系统预置占位文本，不是医院已确认的正式领养协议。\n"
+                            "请院长在后台替换为正式正文，并点击「确认可用于正式签署」后，客户才能签署。\n\n"
+                            "在正式文本确认前，小程序不能完成领养签署。"
+                        ),
+                    },
+                )
+            adopt_cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
+            missing = [col for col, _sql in adopt_alters if col not in adopt_cols]
+            if missing:
+                raise RuntimeError("领养迁移失败，缺少列：" + ",".join(missing))
+            tpl_tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
+            if "adoption_agreement_templates" not in tpl_tables:
+                raise RuntimeError("领养迁移失败：adoption_agreement_templates 表不存在")
+
+
+_ADOPTION_REQUIRED_COLUMNS = (
+    "sterilized", "vaccinated", "dewormed",
+    "image3_path", "image4_path", "image5_path", "image6_path",
+    "adopter_name", "adopter_phone", "adopter_address", "adopter_id_number",
+    "adopted_at", "adoption_channel", "signature_path", "signed_agreement_text",
+    "customer_id", "medical_pet_id",
+)
+
+
+def _assert_adoption_schema() -> None:
+    """启动后必须具备领养闭环列。缺列时直接失败，避免页面报错却看不出原因。"""
+    if not settings.database_url.startswith("sqlite"):
+        return
+    with engine.connect() as conn:
+        tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
+        if "adoption_pets" not in tables:
+            raise RuntimeError("领养迁移失败：adoption_pets 表不存在")
+        cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
+        missing = [col for col in _ADOPTION_REQUIRED_COLUMNS if col not in cols]
+        if missing:
+            raise RuntimeError("领养迁移失败，缺少列：" + ",".join(missing))
+        if "adoption_agreement_templates" not in tables:
+            raise RuntimeError("领养迁移失败：adoption_agreement_templates 表不存在")
 
 
 def _try_sqlite_migrations() -> None:
@@ -1081,6 +1179,60 @@ def _try_sqlite_migrations() -> None:
                 "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP"
                 ")"
             ))
+            adopt_cols = {c[1] for c in conn.execute(text("PRAGMA table_info(adoption_pets)")).fetchall()}
+            adopt_alters = [
+                ("sterilized", "ALTER TABLE adoption_pets ADD COLUMN sterilized VARCHAR(20) DEFAULT 'unknown'"),
+                ("vaccinated", "ALTER TABLE adoption_pets ADD COLUMN vaccinated VARCHAR(20) DEFAULT 'unknown'"),
+                ("dewormed", "ALTER TABLE adoption_pets ADD COLUMN dewormed VARCHAR(20) DEFAULT 'unknown'"),
+                ("image3_path", "ALTER TABLE adoption_pets ADD COLUMN image3_path VARCHAR(512) DEFAULT ''"),
+                ("image4_path", "ALTER TABLE adoption_pets ADD COLUMN image4_path VARCHAR(512) DEFAULT ''"),
+                ("image5_path", "ALTER TABLE adoption_pets ADD COLUMN image5_path VARCHAR(512) DEFAULT ''"),
+                ("image6_path", "ALTER TABLE adoption_pets ADD COLUMN image6_path VARCHAR(512) DEFAULT ''"),
+                ("adopter_name", "ALTER TABLE adoption_pets ADD COLUMN adopter_name VARCHAR(120) DEFAULT ''"),
+                ("adopter_phone", "ALTER TABLE adoption_pets ADD COLUMN adopter_phone VARCHAR(40) DEFAULT ''"),
+                ("adopter_address", "ALTER TABLE adoption_pets ADD COLUMN adopter_address VARCHAR(500) DEFAULT ''"),
+                ("adopter_id_number", "ALTER TABLE adoption_pets ADD COLUMN adopter_id_number VARCHAR(40) DEFAULT ''"),
+                ("adopted_at", "ALTER TABLE adoption_pets ADD COLUMN adopted_at DATETIME"),
+                ("adoption_channel", "ALTER TABLE adoption_pets ADD COLUMN adoption_channel VARCHAR(20) DEFAULT ''"),
+                ("signature_path", "ALTER TABLE adoption_pets ADD COLUMN signature_path VARCHAR(512) DEFAULT ''"),
+                ("signed_agreement_text", "ALTER TABLE adoption_pets ADD COLUMN signed_agreement_text TEXT DEFAULT ''"),
+                ("customer_id", "ALTER TABLE adoption_pets ADD COLUMN customer_id INTEGER"),
+                ("medical_pet_id", "ALTER TABLE adoption_pets ADD COLUMN medical_pet_id INTEGER"),
+            ]
+            for col, sql in adopt_alters:
+                if col not in adopt_cols:
+                    conn.execute(text(sql))
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS adoption_agreement_templates ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "title VARCHAR(120) DEFAULT '领养协议', "
+                "body_text TEXT DEFAULT '', "
+                "status VARCHAR(20) DEFAULT 'draft', "
+                "confirmed_at DATETIME, "
+                "confirmed_by VARCHAR(80) DEFAULT '', "
+                "updated_by VARCHAR(80) DEFAULT '', "
+                "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+                "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP"
+                ")"
+            ))
+            existing_tpl = conn.execute(text("SELECT id FROM adoption_agreement_templates LIMIT 1")).fetchone()
+            if not existing_tpl:
+                conn.execute(
+                    text(
+                        "INSERT INTO adoption_agreement_templates "
+                        "(title, body_text, status, confirmed_by, updated_by, created_at, updated_at) "
+                        "VALUES (:t, :b, 'draft', '', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                    ),
+                    {
+                        "t": "领养协议",
+                        "b": (
+                            "【草稿，待院长确认】\n\n"
+                            "本页为系统预置占位文本，不是医院已确认的正式领养协议。\n"
+                            "请院长在后台替换为正式正文，并点击「确认可用于正式签署」后，客户才能签署。\n\n"
+                            "在正式文本确认前，小程序不能完成领养签署。"
+                        ),
+                    },
+                )
 
             # invoices 收费单
             conn.execute(text(

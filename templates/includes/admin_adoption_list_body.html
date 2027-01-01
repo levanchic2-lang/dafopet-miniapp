@@ -1,15 +1,10 @@
+{% if msg %}<div class="msg ok">{{ msg }}</div>{% endif %}
+{% if err %}<div class="msg err">{{ err }}</div>{% endif %}
+{% if request.query_params.get('msg') and not msg %}<div class="msg ok">{{ request.query_params.get('msg') }}</div>{% endif %}
 
-{% if msg %}<div class="msg ok"><i data-lucide="check-circle-2"></i> {{ msg }}</div>{% endif %}
-{% if request.query_params.get('msg') %}<div class="msg ok"><i data-lucide="check-circle-2"></i> {{ request.query_params.get('msg') }}</div>{% endif %}
-
-<div class="page-head">
-  <div>
-    <h1><span class="ph-icon"><i data-lucide="cat"></i></span>待领养动物</h1>
-    <p class="ph-sub">共 {{ pets|length }} 条记录</p>
-  </div>
-  <div class="ph-actions">
-    <a href="/admin/adoption/new" class="btn" style="font-size:0.88rem;"><i data-lucide="plus"></i> 新增动物</a>
-  </div>
+<div class="adoption-toolbar" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:1rem;">
+  <p class="ph-sub" style="margin:0;">共 {{ pets|length }} 条记录</p>
+  <a href="/admin/adoption/new" class="btn">新增动物</a>
 </div>
 
 {% if pets %}
@@ -21,30 +16,39 @@
       <img src="/api/adoption/{{ pet.id }}/image/1" alt="{{ pet.name }}" />
       {% else %}
       <div class="adoption-img-placeholder">
-        <span style="font-size:2.5rem;">{{ ('<i data-lucide="cat"></i>' if pet.species == 'cat' else '<i data-lucide="dog"></i>' if pet.species == 'dog' else '<i data-lucide="paw-print"></i>')|safe }}</span>
         <span>暂无图片</span>
       </div>
       {% endif %}
       <div class="adoption-status-overlay">
         {% if pet.status == 'available' %}
-          <span class="pill pill-ok"><i data-lucide="check"></i> 待领养</span>
+          <span class="pill pill-ok">待领养</span>
         {% elif pet.status == 'adopted' %}
           <span class="pill pill-gray">已领养</span>
         {% else %}
-          <span class="pill pill-warn">暂停</span>
+          <span class="pill pill-warn">暂不公开</span>
         {% endif %}
       </div>
     </div>
     <div class="adoption-body">
       <div class="adoption-name">{{ pet.name or '未命名' }}</div>
       <div class="adoption-meta">
-        {{ ('<i data-lucide="cat"></i> 猫' if pet.species == 'cat' else '<i data-lucide="dog"></i> 狗' if pet.species == 'dog' else '<i data-lucide="paw-print"></i> 其他')|safe }}
+        {{ '猫' if pet.species == 'cat' else '犬' if pet.species == 'dog' else '异宠' if pet.species == 'exotic' else '其他' }}
         {% if pet.breed %} · {{ pet.breed }}{% endif %}
         {% if pet.age_estimate %} · {{ pet.age_estimate }}{% endif %}
         {% if pet.gender == 'male' %} · 公{% elif pet.gender == 'female' %} · 母{% endif %}
       </div>
-      <div class="adoption-actions">
-        <a href="/admin/adoption/{{ pet.id }}" class="btn secondary" style="width:100%;text-align:center;font-size:0.82rem;padding:0.4rem 0;">编辑</a>
+      <div class="adoption-actions" style="display:flex;gap:6px;flex-wrap:wrap;">
+        <a href="/admin/adoption/{{ pet.id }}" class="btn secondary" style="flex:1;text-align:center;font-size:0.82rem;padding:0.4rem 0;">编辑</a>
+        <form method="post" action="/admin/adoption/{{ pet.id }}/move" style="display:inline;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+          <input type="hidden" name="direction" value="up"/>
+          <button type="submit" class="btn secondary" {% if loop.first %}disabled{% endif %}>上移</button>
+        </form>
+        <form method="post" action="/admin/adoption/{{ pet.id }}/move" style="display:inline;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+          <input type="hidden" name="direction" value="down"/>
+          <button type="submit" class="btn secondary" {% if loop.last %}disabled{% endif %}>下移</button>
+        </form>
       </div>
     </div>
   </div>
@@ -52,8 +56,6 @@
 </div>
 {% else %}
 <div class="empty-card">
-  <div class="empty-icon"><i data-lucide="cat"></i></div>
-  暂无待领养动物，<a href="/admin/adoption/new" style="color:#3b82f6;">新增第一只 <i data-lucide="arrow-right"></i></a>
+  暂无待领养动物，<a href="/admin/adoption/new">新增第一只</a>
 </div>
 {% endif %}
-

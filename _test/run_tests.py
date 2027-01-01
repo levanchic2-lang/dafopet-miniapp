@@ -147,6 +147,13 @@ def run_apply_units() -> int:
     )
     if stocktake_cost.returncode != 0:
         return stocktake_cost.returncode
+    print("[0/4] 领养管理闭环")
+    adoption = subprocess.run(
+        [sys.executable, str(ROOT / "_test" / "test_adoption_closed_loop.py")],
+        cwd=ROOT,
+    )
+    if adoption.returncode != 0:
+        return adoption.returncode
     node = shutil.which("node")
     if not node:
         print("[x] 未找到 node，无法跑申请页草稿单测")

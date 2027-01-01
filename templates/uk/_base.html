@@ -328,9 +328,11 @@ function switchRibbon(tab) {
 {% block body %}{% endblock %}
 </main>
 
+{% block footer %}
 <footer class="uk-footer">
   图像识别结论仅供辅助参考 · 最终以到院核对与医生判断为准 · 严禁家养猫冒充流浪猫申请
 </footer>
+{% endblock %}
 
 {% if request.session.get('admin') %}
 <div class="qtabs" id="qtabs"></div>

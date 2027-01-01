@@ -1,7 +1,22 @@
 {% extends "uk/_base.html" %}
 {% block title %}待领养管理 · 大风动物医院{% endblock %}
+{% block footer %}
+<footer class="uk-footer">待领养信息由医院发布 · 公开前请确认资料完整 · 领养需签署协议并完成建档</footer>
+{% endblock %}
 {% block body %}
-<style>{% include "uk/_chrome.css" %}</style>
+<style>
+{% include "uk/_chrome.css" %}
+.adoption-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:16px; }
+.adoption-card { background:var(--paper); border:0.5px solid var(--hair); }
+.adoption-img-wrap { width:100%; height:180px; background:var(--bg); position:relative; }
+.adoption-img-wrap img { width:100%; height:100%; object-fit:cover; display:block; }
+.adoption-img-placeholder { width:100%; height:100%; display:flex; align-items:center; justify-content:center; color:var(--ink-3); }
+.adoption-status-overlay { position:absolute; top:8px; right:8px; }
+.adoption-body { padding:12px 14px 16px; }
+.adoption-name { font-size:1.05rem; font-weight:700; }
+.adoption-meta { color:var(--ink-3); font-size:0.88rem; margin:6px 0 12px; }
+.empty-card { padding:40px 0; color:var(--ink-3); }
+</style>
 <div class="ukc-bc"><a href="/admin">后台</a><span class="sep">/</span><span>待领养管理</span></div>
 <div class="ukc-head">
   <div>
@@ -9,7 +24,14 @@
       <span class="sub">流浪猫狗领养信息发布与管理</span>
     </h1>
   </div>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;">
+    <a href="/admin/adoption/template" class="btn secondary">领养协议模板</a>
+    <a href="/admin/adoption/new" class="btn">新增动物</a>
+  </div>
 </div>
 <hr class="ukc-rule-double"/>
+{% if not agreement_ready %}
+<div class="msg err">领养协议仍是草稿或尚未确认，客户暂时不能在小程序正式签署。请先到「领养协议模板」替换正文并确认。</div>
+{% endif %}
 {% include "includes/admin_adoption_list_body.html" %}
 {% endblock %}
