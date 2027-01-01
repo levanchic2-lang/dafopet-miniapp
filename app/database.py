@@ -2039,10 +2039,18 @@ def _try_sqlite_migrations() -> None:
                 "store_name VARCHAR(120) UNIQUE NOT NULL, "
                 "tnr_monthly_quota INTEGER DEFAULT 30, "
                 "tnr_accepting BOOLEAN DEFAULT 1, "
+                "tnr_extra_daily_slot BOOLEAN DEFAULT 0, "
                 "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
                 "updated_by VARCHAR(80) DEFAULT ''"
                 ")"
             ))
+            tnr_cfg_cols = conn.execute(text("PRAGMA table_info(tnr_store_configs)")).fetchall()
+            tnr_cfg_names = {c[1] for c in tnr_cfg_cols} if tnr_cfg_cols else set()
+            if tnr_cfg_cols and "tnr_extra_daily_slot" not in tnr_cfg_names:
+                conn.execute(text(
+                    "ALTER TABLE tnr_store_configs ADD COLUMN tnr_extra_daily_slot BOOLEAN DEFAULT 0"
+                ))
+                conn.commit()
 
             # ── 钱包系统 ───────────────────────────────────
             conn.execute(text(

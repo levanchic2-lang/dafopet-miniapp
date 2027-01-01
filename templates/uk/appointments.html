@@ -85,6 +85,15 @@
     letter-spacing: 1.5px; color: var(--ink-2); font-style: italic;
   }
   .ap-tnr-card form button:hover { color: var(--ink); border-color: var(--ink-3); }
+  .ap-tnr-card .daily {
+    margin-top: 10px; padding-top: 10px;
+    border-top: 0.5px solid var(--hair);
+    font-family: var(--font-serif); font-size: 9.5pt; color: var(--ink-2);
+    line-height: 1.6;
+  }
+  .ap-tnr-card .daily b { font-family: var(--font-numeric); color: var(--ink); }
+  .ap-tnr-card .daily .on { color: var(--accent-green); }
+  .ap-tnr-card form.extra { margin-top: 8px; }
   .ap-tnr-foot {
     font-size: 8.5pt; color: var(--ink-3); font-style: italic;
     margin-top: 12px; letter-spacing: 0.5px; line-height: 1.6;
@@ -529,6 +538,18 @@
           {% if sq.accepting %}点击关闭预约{% else %}点击重新开放{% endif %}
         </button>
       </form>
+      {% if sq.show_extra_daily_toggle %}
+      <div class="daily">
+        每日上限 <b>{{ sq.daily_max }}</b> 台
+        {% if sq.extra_daily_slot %}<span class="on"> · 临时名额已开启</span>{% else %} · 临时名额未开启{% endif %}
+      </div>
+      <form class="extra" method="post" action="/admin/tnr-quota/{{ sq.store_index }}/extra-daily">
+        <input type="hidden" name="csrf_token" value="{{ request.session.get('csrf_token','') }}">
+        <button type="submit">
+          {% if sq.extra_daily_slot %}关闭临时名额{% else %}开启临时名额{% endif %}
+        </button>
+      </form>
+      {% endif %}
     </div>
     {% endfor %}
   </div>
@@ -557,8 +578,8 @@
   </a>
   <div class="stat-cell">
     <div class="stat-label">今&nbsp;日&nbsp;TNR&nbsp;手&nbsp;术</div>
-    <div class="stat-value">{{ stats.tnr_today | default(0) }}<span> / {{ stats.tnr_daily_max | default(2) }}</span></div>
-    <div class="stat-sub">每店每日上限 {{ stats.tnr_daily_max | default(2) }} 台</div>
+    <div class="stat-value">{{ stats.tnr_today | default(0) }}</div>
+    <div class="stat-sub">东环店每日上限 {{ stats.tnr_daily_max | default(2) }} 台 · 横岗店每日上限 {{ stats.tnr_henggang_daily_max | default(2) }} 台</div>
   </div>
 </div>
 
@@ -673,7 +694,7 @@
     <ul>
       <li>仅对申请状态「已通过/预通过/已预约」的用户显示 TNR 板块</li>
       <li>预约时间须在 11:00–18:00 之间；东环店从 13:00 开始（更早时段不可预约）</li>
-      <li>每店每日上限 <strong>2 台</strong> TNR 手术（不含取消/爽约）</li>
+      <li>每店每日上限 <strong>2 台</strong> TNR 手术（不含取消/爽约）；横岗店开启临时名额后为 <strong>3 台</strong></li>
       <li>每店每月上限 <strong>30 个</strong>已确认 TNR 预约</li>
       <li>单月爽约 <strong>3 次</strong>，账户限制 <strong>90 天</strong>不能新预约</li>
       <li>时长固定 60 分钟，服务项目固定「TNR 手术安排」</li>

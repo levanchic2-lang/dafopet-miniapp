@@ -1755,6 +1755,7 @@ _TNR_STORE_EARLIEST = {
     "东环店": "13:00",
 }
 _TNR_DAILY_MAX = 2
+_TNR_HENGGANG_EXTRA_DAILY = 1    # 横岗店临时名额打开时，每日上限变为 3
 _TNR_MONTHLY_QUOTA = 30          # 每月已确认 TNR 预约上限
 _TNR_NOSHOW_BAN_COUNT = 3        # 单月爽约次数达到此值触发封禁
 _TNR_NOSHOW_BAN_DAYS  = 90       # 封禁天数
@@ -1962,11 +1963,28 @@ def _get_tnr_store_config(db: "Session", store_name: str) -> "TnrStoreConfig":
             store_name=store_name,
             tnr_monthly_quota=_TNR_MONTHLY_QUOTA,
             tnr_accepting=True,
+            tnr_extra_daily_slot=False,
         )
         db.add(cfg)
         db.commit()
         db.refresh(cfg)
     return cfg
+
+
+def _tnr_config_store_name(store: str) -> str:
+    """配额表按门店全名存。短名也能对上同一行。"""
+    short = _store_short(store)
+    return _STORE_SHORT_TO_FULL.get(short, (store or "").strip())
+
+
+def _tnr_daily_max(db: "Session", store: str) -> int:
+    """每店每日 TNR 上限。仅横岗店在临时名额打开时为 3，其余始终为 2。"""
+    if _store_short(store) != "横岗店":
+        return _TNR_DAILY_MAX
+    cfg = _get_tnr_store_config(db, _tnr_config_store_name(store))
+    if bool(getattr(cfg, "tnr_extra_daily_slot", False)):
+        return _TNR_DAILY_MAX + _TNR_HENGGANG_EXTRA_DAILY
+    return _TNR_DAILY_MAX
 
 
 def _get_tnr_monthly_confirmed_count(db: "Session", store: str, year_month: str) -> int:
@@ -2119,8 +2137,9 @@ def _check_tnr_constraints(
     if exclude_id is not None:
         q = q.filter(Appointment.id != exclude_id)
     count = q.count()
-    if count >= _TNR_DAILY_MAX:
-        return f"该门店 {appointment_date} TNR 手术预约已约满（每日上限 {_TNR_DAILY_MAX} 个），请改约其他日期。"
+    daily_max = _tnr_daily_max(db, store)
+    if count >= daily_max:
+        return f"该门店 {appointment_date} TNR 手术预约已约满（每日上限 {daily_max} 个），请改约其他日期。"
     # 门店手动开关校验
     cfg = _get_tnr_store_config(db, store)
     if not cfg.tnr_accepting:
@@ -4732,6 +4751,7 @@ async def page_admin_appointments(
     for _store in _CLINIC_STORES:
         _cfg = _get_tnr_store_config(db, _store)
         _monthly = _get_tnr_monthly_confirmed_count(db, _store, _this_month)
+        _daily_max = _tnr_daily_max(db, _store)
         _tnr_quota_status.append({
             "store": _store,
             "store_index": list(_CLINIC_STORES).index(_store),
@@ -4739,13 +4759,21 @@ async def page_admin_appointments(
             "monthly_count": _monthly,
             "monthly_quota": _cfg.tnr_monthly_quota,
             "is_open": _cfg.tnr_accepting and (_monthly < _cfg.tnr_monthly_quota),
+            "daily_max": _daily_max,
+            "extra_daily_slot": bool(getattr(_cfg, "tnr_extra_daily_slot", False)) and _store_short(_store) == "横岗店",
+            "show_extra_daily_toggle": _store_short(_store) == "横岗店",
         })
+    _henggang_daily_max = next(
+        (row["daily_max"] for row in _tnr_quota_status if _store_short(row["store"]) == "横岗店"),
+        _TNR_DAILY_MAX,
+    )
     stats = {
         "today_active":  len(_today_appts),
         "pending_total": _pending_q.count(),
         "expired_unhandled": _expired_q.count(),
         "tnr_today":     sum(1 for a in _today_appts if a.category == AppointmentCategory.tnr.value),
         "tnr_daily_max": _TNR_DAILY_MAX,
+        "tnr_henggang_daily_max": _henggang_daily_max,
         "tnr_quota_status": _tnr_quota_status,
     }
 
@@ -12077,6 +12105,38 @@ async def admin_tnr_quota_toggle(
     cfg.updated_at = datetime.utcnow()
     db.commit()
     # referer 仅用于同站回跳，过开放重定向护栏
+    from urllib.parse import urlparse as _urlparse
+    ref = request.headers.get("referer") or ""
+    try:
+        ref_path = _urlparse(ref).path or ""
+    except Exception:
+        ref_path = ""
+    next_url = _safe_next(ref_path, "/admin/appointments")
+    return RedirectResponse(next_url, status_code=302)
+
+
+@app.post("/admin/tnr-quota/{store_index}/extra-daily")
+async def admin_tnr_extra_daily_toggle(
+    request: Request,
+    store_index: int,
+    db: Session = Depends(get_db),
+):
+    """横岗店临时每日名额开关。打开后该店每日上限 3，关闭后恢复 2。不改已有预约。"""
+    if not request.session.get("admin"):
+        return RedirectResponse("/admin/login", status_code=302)
+    form = await request.form()
+    _require_csrf(request, str(form.get("csrf_token", "")))
+    stores = list(_CLINIC_STORES)
+    if store_index < 0 or store_index >= len(stores):
+        raise HTTPException(400, "无效的门店编号")
+    store_name = stores[store_index]
+    if _store_short(store_name) != "横岗店":
+        raise HTTPException(400, "临时名额仅横岗店可用")
+    cfg = _get_tnr_store_config(db, store_name)
+    cfg.tnr_extra_daily_slot = not bool(getattr(cfg, "tnr_extra_daily_slot", False))
+    cfg.updated_by = request.session.get("admin_user", "admin")
+    cfg.updated_at = datetime.utcnow()
+    db.commit()
     from urllib.parse import urlparse as _urlparse
     ref = request.headers.get("referer") or ""
     try:
