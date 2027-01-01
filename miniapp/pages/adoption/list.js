@@ -12,6 +12,12 @@ Page({
 
   onLoad() {
     this.setData({ apiBase: app.globalData.apiBase });
+    if (wx.showShareMenu) {
+      wx.showShareMenu({
+        withShareTicket: true,
+        menus: ["shareAppMessage", "shareTimeline"],
+      });
+    }
     this._load();
   },
 

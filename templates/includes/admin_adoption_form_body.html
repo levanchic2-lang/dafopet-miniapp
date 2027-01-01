@@ -1,14 +1,17 @@
 {% set is_new = pet is none %}
 <div style="display:flex;align-items:center;gap:0.75rem;margin-bottom:1rem;flex-wrap:wrap;">
- <a href="/admin/adoption" class="btn secondary" style="font-size:0.85rem;"><i data-lucide="arrow-left"></i> 返回列表</a>
+ <a href="/admin/adoption" class="btn secondary" style="font-size:0.85rem;">返回列表</a>
  <h1 style="margin:0;font-size:1.25rem;">{{ '新增待领养动物' if is_new else '编辑：' ~ (pet.name or '未命名') }}</h1>
+ {% if pet %}
+ <span class="pill {% if pet.status == 'available' %}pill-ok{% elif pet.status == 'adopted' %}pill-gray{% else %}pill-warn{% endif %}">{{ status_zh.get(pet.status, pet.status) }}</span>
+ {% endif %}
 </div>
 
 {% if msg %}<div class="msg ok">{{ msg }}</div>{% endif %}
+{% if err %}<div class="msg err">{{ err }}</div>{% endif %}
 
 <div style="display:grid;grid-template-columns:1fr 340px;gap:1rem;align-items:start;">
 
- <!-- 左：基本信息 + 媒体 -->
  <div>
  <div class="card" style="margin-bottom:1rem;">
  <h3 style="margin:0 0 1rem;font-size:0.95rem;">基本信息</h3>
@@ -47,8 +50,40 @@
  </select>
  </div>
  <div>
- <label>排序（数字越小越靠前）</label>
- <input type="number" name="sort_order" value="{{ pet.sort_order if pet else 0 }}" min="0"/>
+ <label>公开状态</label>
+ {% if pet and pet.status == 'adopted' %}
+ <input type="hidden" name="status" value="adopted"/>
+ <input value="已领养" disabled/>
+ {% else %}
+ <select name="status">
+ <option value="paused" {{ 'selected' if (not pet) or pet.status == 'paused' }}>暂不公开</option>
+ <option value="available" {{ 'selected' if pet and pet.status == 'available' }}>待领养</option>
+ </select>
+ {% endif %}
+ </div>
+ <div>
+ <label>绝育</label>
+ <select name="sterilized">
+ {% for k, zh in sterilized_zh.items() %}
+ <option value="{{ k }}" {{ 'selected' if (pet.sterilized if pet else 'unknown') == k }}>{{ zh }}</option>
+ {% endfor %}
+ </select>
+ </div>
+ <div>
+ <label>疫苗</label>
+ <select name="vaccinated">
+ {% for k, zh in vaccinated_zh.items() %}
+ <option value="{{ k }}" {{ 'selected' if (pet.vaccinated if pet else 'unknown') == k }}>{{ zh }}</option>
+ {% endfor %}
+ </select>
+ </div>
+ <div>
+ <label>驱虫</label>
+ <select name="dewormed">
+ {% for k, zh in dewormed_zh.items() %}
+ <option value="{{ k }}" {{ 'selected' if (pet.dewormed if pet else 'unknown') == k }}>{{ zh }}</option>
+ {% endfor %}
+ </select>
  </div>
  </div>
 
@@ -65,49 +100,28 @@
  <textarea name="requirements" style="min-height:80px;">{{ pet.requirements if pet else '' }}</textarea>
  </div>
 
- {% if not is_new %}
- <div style="margin-top:0.75rem;">
- <label>状态</label>
- <select name="status">
- {% for k, zh in status_zh.items() %}
- <option value="{{ k }}" {{ 'selected' if pet.status == k }}>{{ zh }}</option>
- {% endfor %}
- </select>
- </div>
- {% endif %}
-
- <!-- 图片上传 -->
  <div style="margin-top:1rem;">
- <h3 style="margin:0 0 0.75rem;font-size:0.92rem;">图片（最多 2 张）</h3>
+ <h3 style="margin:0 0 0.75rem;font-size:0.92rem;">图片（最多 6 张）</h3>
  <div class="row2">
+ {% for n in range(1, 7) %}
  <div>
- <label>图片 1</label>
- {% if pet and pet.image1_path %}
+ <label>图片 {{ n }}</label>
+ {% if pet and pet.image_path(n) %}
  <div style="margin-bottom:0.4rem;">
- <img src="/api/adoption/{{ pet.id }}/image/1" style="max-height:120px;border-radius:6px;border:1px solid var(--border);"/>
+ <img src="/api/adoption/{{ pet.id }}/image/{{ n }}" style="max-height:120px;border:1px solid var(--border);"/>
  </div>
  <div style="font-size:0.75rem;color:var(--muted);margin-bottom:0.3rem;">重新上传将替换现有图片</div>
  {% endif %}
- <input type="file" name="image1" accept="image/*"/>
+ <input type="file" name="image{{ n }}" accept="image/*"/>
  </div>
- <div>
- <label>图片 2</label>
- {% if pet and pet.image2_path %}
- <div style="margin-bottom:0.4rem;">
- <img src="/api/adoption/{{ pet.id }}/image/2" style="max-height:120px;border-radius:6px;border:1px solid var(--border);"/>
- </div>
- <div style="font-size:0.75rem;color:var(--muted);margin-bottom:0.3rem;">重新上传将替换现有图片</div>
- {% endif %}
- <input type="file" name="image2" accept="image/*"/>
- </div>
+ {% endfor %}
  </div>
  </div>
 
- <!-- 视频上传 -->
  <div style="margin-top:0.75rem;">
  <label>视频（最多 1 个）</label>
  {% if pet and pet.video_path %}
- <div style="margin-bottom:0.4rem;font-size:0.82rem;color:#15803d;"><i data-lucide="check"></i> 已上传视频，重新上传将替换</div>
+ <div style="margin-bottom:0.4rem;font-size:0.82rem;color:#15803d;">已上传视频，重新上传将替换</div>
  {% endif %}
  <input type="file" name="video" accept="video/*"/>
  </div>
@@ -119,38 +133,73 @@
  </div>
  </div>
 
- <!-- 右：操作面板 -->
  <div style="display:flex;flex-direction:column;gap:1rem;">
 
  {% if not is_new %}
- <!-- 标记已领养 -->
+ {% if pet.status == 'adopted' %}
  <div class="card">
- <h3 style="margin:0 0 0.75rem;font-size:0.95rem;">标记已领养</h3>
+ <h3 style="margin:0 0 0.75rem;font-size:0.95rem;">领养记录</h3>
+ <p style="margin:0 0 0.4rem;">状态：已领养</p>
+ <p style="margin:0 0 0.4rem;">领养人：{{ pet.adopter_name or '—' }}</p>
+ <p style="margin:0 0 0.4rem;">电话：{{ pet.adopter_phone or '—' }}</p>
+ {% if pet.adopter_address %}<p style="margin:0 0 0.4rem;">地址：{{ pet.adopter_address }}</p>{% endif %}
+ <p style="margin:0 0 0.4rem;">签署时间：{% if pet.adopted_at %}{{ (pet.adopted_at | bjtime).strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %}</p>
+ <p style="margin:0 0 0.4rem;">办理方式：{{ '小程序签署' if pet.adoption_channel == 'online' else '线下协议补录' if pet.adoption_channel == 'paper' else '—' }}</p>
+ {% if customer %}
+ <p style="margin:0 0 0.4rem;">客户档案：<a href="/admin/customers/{{ customer.id }}">{{ customer.name or '未命名' }} · #{{ customer.id }}</a></p>
+ {% endif %}
+ {% if medical_pet %}
+ <p style="margin:0 0 0.4rem;">宠物档案：{{ medical_pet.name or '未命名' }} · #{{ medical_pet.id }}{% if medical_pet.medical_record_no %} · {{ medical_pet.medical_record_no }}{% endif %}</p>
+ {% endif %}
+ {% if pet.adoption_agreement_path %}
+ <p style="margin:0.6rem 0 0;"><a href="/admin/adoption/{{ pet.id }}/agreement" target="_blank">查看补录协议</a></p>
+ {% endif %}
+ {% if pet.signature_path %}
+ <p style="margin:0.4rem 0 0;"><a href="/admin/adoption/{{ pet.id }}/signature" target="_blank">查看手写签名</a></p>
+ {% endif %}
+ {% if pet.signed_agreement_text %}
+ <div style="margin-top:0.75rem;white-space:pre-wrap;font-size:0.85rem;color:var(--ink-2);">{{ pet.signed_agreement_text }}</div>
+ {% endif %}
+ </div>
+ {% else %}
+ <div class="card">
+ <h3 style="margin:0 0 0.75rem;font-size:0.95rem;">线下已签协议补录</h3>
  <p style="font-size:0.82rem;color:var(--muted);margin-bottom:0.75rem;">
- 上传领养协议后标记为已领养，小程序将自动隐藏此动物。
+ 客户主路径是在小程序签署领养协议。若已在线下签完纸质协议，请在此上传已签文件，并填写领养人信息。补录后状态变为已领养，并写入客户和宠物档案。未上传协议不能标记已领养。
  </p>
  <form method="post" action="/admin/adoption/{{ pet.id }}/adopt" enctype="multipart/form-data">
  <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
- {% if pet.adoption_agreement_path %}
- <div style="font-size:0.82rem;color:#15803d;margin-bottom:0.5rem;">
- <i data-lucide="check"></i> 已上传协议 <a href="/admin/adoption/{{ pet.id }}/agreement" target="_blank" style="font-size:0.78rem;">查看</a>
+ <div>
+ <label>领养人姓名</label>
+ <input name="adopter_name" required/>
  </div>
- {% endif %}
- <label style="font-size:0.82rem;">领养协议（图片或 PDF）</label>
- <input type="file" name="agreement" accept="image/*,.pdf" style="margin-bottom:0.6rem;"/>
- <button type="submit" class="btn" style="width:100%;background:#15803d;">
- <i data-lucide="check"></i> 确认已领养
- </button>
+ <div>
+ <label>领养人电话</label>
+ <input name="adopter_phone" required/>
+ </div>
+ <div>
+ <label>地址（选填）</label>
+ <input name="adopter_address"/>
+ </div>
+ <div>
+ <label>身份证号（选填）</label>
+ <input name="adopter_id_number"/>
+ </div>
+ <div>
+ <label>已签署协议（图片或 PDF，必填）</label>
+ <input type="file" name="agreement" accept="image/*,.pdf" required/>
+ </div>
+ <button type="submit" class="btn" style="width:100%;margin-top:0.75rem;">确认补录为已领养</button>
  </form>
  </div>
+ {% endif %}
 
- <!-- 删除 -->
  <div class="card">
  <h3 style="margin:0 0 0.75rem;font-size:0.9rem;color:var(--muted);">危险操作</h3>
  <form method="post" action="/admin/adoption/{{ pet.id }}/delete"
  onsubmit="return confirm('确认删除「{{ pet.name }}」？此操作不可恢复。')">
  <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
- <button type="submit" class="btn" style="width:100%;background:#dc2626;font-size:0.85rem;">删除此记录</button>
+ <button type="submit" class="btn" style="width:100%;background:#7a2828;font-size:0.85rem;">删除此记录</button>
  </form>
  </div>
  {% endif %}

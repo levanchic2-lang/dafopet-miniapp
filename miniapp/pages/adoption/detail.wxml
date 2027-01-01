@@ -1,52 +1,70 @@
 <view class="page" wx:if="{{pet}}">
 
-  <!-- 图片轮播 -->
   <swiper wx:if="{{images.length > 0}}" class="swiper" indicator-dots="{{images.length > 1}}" autoplay circular>
     <swiper-item wx:for="{{images}}" wx:key="*this">
       <image src="{{item}}" class="swiper-img" mode="aspectFill" />
     </swiper-item>
   </swiper>
   <view wx:else class="swiper-placeholder">
-    {{pet.species === 'cat' ? '🐱' : pet.species === 'dog' ? '🐶' : '🐾'}}
+    {{pet.species === 'cat' ? '猫' : pet.species === 'dog' ? '犬' : '其他'}}
   </view>
 
-  <!-- 基本信息 -->
   <view class="card">
     <view class="name">{{pet.name}}</view>
+    <view class="status-pill {{pet.status === 'adopted' ? 'adopted' : ''}}">{{pet.status_zh || (pet.status === 'adopted' ? '已领养' : '待领养')}}</view>
     <view class="meta">
-      {{pet.species === 'cat' ? '猫' : pet.species === 'dog' ? '狗' : '其他'}}
+      {{pet.species === 'cat' ? '猫' : pet.species === 'dog' ? '犬' : '其他'}}
       <text wx:if="{{pet.breed}}"> · {{pet.breed}}</text>
       <text wx:if="{{pet.age_estimate}}"> · {{pet.age_estimate}}</text>
       <text wx:if="{{pet.gender === 'male'}}"> · 公</text>
       <text wx:if="{{pet.gender === 'female'}}"> · 母</text>
     </view>
 
+    <view class="health-row">
+      <view class="health-item">绝育 {{pet.sterilized_zh || '未知'}}</view>
+      <view class="health-item">疫苗 {{pet.vaccinated_zh || '未知'}}</view>
+      <view class="health-item">驱虫 {{pet.dewormed_zh || '未知'}}</view>
+    </view>
+
     <view wx:if="{{pet.personality}}">
-      <view class="section-title">🐾 性格特点</view>
+      <view class="section-title">性格特点</view>
       <view class="section-text">{{pet.personality}}</view>
     </view>
 
     <view wx:if="{{pet.health_note}}">
-      <view class="section-title">💉 健康状况</view>
+      <view class="section-title">健康状况</view>
       <view class="section-text">{{pet.health_note}}</view>
     </view>
 
     <view wx:if="{{pet.requirements}}">
-      <view class="section-title">📋 领养要求</view>
+      <view class="section-title">领养要求</view>
       <view class="section-text">{{pet.requirements}}</view>
     </view>
   </view>
 
-  <!-- 视频 -->
   <view wx:if="{{pet.has_video}}" class="card">
-    <view class="section-title">🎥 视频</view>
+    <view class="section-title">视频</view>
     <video src="{{apiBase}}/api/adoption/{{pet.id}}/video" class="video" controls />
   </view>
 
-  <!-- 底部联系按钮 -->
+  <view class="card share-card">
+    <view class="section-title">帮忙转发</view>
+    <view class="section-text">请点右上角「···」转发给好友，或分享到朋友圈。小程序不能代您自动发朋友圈。好友打开后会进入这只动物的详情。</view>
+    <button class="share-btn" open-type="share">转发给好友</button>
+    <button class="share-btn ghost" bindtap="onShowShareHint">如何分享到朋友圈</button>
+  </view>
+
+  <view wx:if="{{pet.status === 'adopted'}}" class="card adopted-card">
+    <view class="section-title">已领养</view>
+    <view class="section-text">这只动物已经完成领养，不能再申请签署。</view>
+  </view>
+
   <view class="bottom-bar">
-    <button class="contact-btn phone-btn" bindtap="onCallPhone">📞 拨打电话</button>
-    <button class="contact-btn cs-btn" open-type="contact">💬 联系客服</button>
+    <button class="contact-btn phone-btn" bindtap="onCallPhone">拨打电话</button>
+    <button wx:if="{{pet.status === 'available'}}" class="contact-btn adopt-btn" bindtap="onApplyAdopt">申请领养</button>
+    <button wx:else class="contact-btn cs-btn" open-type="contact">联系客服</button>
   </view>
 
 </view>
+
+<view wx:elif="{{loadError}}" class="empty-state">{{loadError}}</view>

@@ -20,6 +20,7 @@
     "pages/immunization/index",
     "pages/adoption/list",
     "pages/adoption/detail",
+    "pages/adoption/sign",
     "pages/bind/bind",
     "pages/staff/login/login",
     "pages/staff/today/today",

@@ -1,0 +1,61 @@
+{% extends "uk/_base.html" %}
+{% block title %}领养协议模板 · 大风动物医院{% endblock %}
+{% block footer %}
+<footer class="uk-footer">待领养信息由医院发布 · 公开前请确认资料完整 · 领养需签署协议并完成建档</footer>
+{% endblock %}
+{% block body %}
+<style>
+{% include "uk/_chrome.css" %}
+.uk-wrap label { display:block; margin:10px 0 6px; }
+.uk-wrap input, .uk-wrap textarea { width:100%; box-sizing:border-box; }
+</style>
+<div class="ukc-bc"><a href="/admin">后台</a><span class="sep">/</span><a href="/admin/adoption">待领养管理</a><span class="sep">/</span><span>领养协议模板</span></div>
+<div class="ukc-head">
+  <div>
+    <h1>领&nbsp;养&nbsp;协&nbsp;议&nbsp;模&nbsp;板
+      <span class="sub">院长确认正文后，客户才能在小程序正式签署</span>
+    </h1>
+  </div>
+  <a href="/admin/adoption" class="btn secondary">返回列表</a>
+</div>
+<hr class="ukc-rule-double"/>
+
+{% if msg %}<div class="msg ok">{{ msg }}</div>{% endif %}
+{% if err %}<div class="msg err">{{ err }}</div>{% endif %}
+
+<div class="card" style="margin-bottom:1rem;">
+  {% if ready %}
+  <p style="margin:0;color:var(--accent-green);">当前状态：已确认，可用于正式签署。</p>
+  {% if tpl.confirmed_by %}<p style="margin:8px 0 0;color:var(--ink-3);font-size:0.9rem;">确认人 {{ tpl.confirmed_by }}{% if tpl.confirmed_at %} · {{ (tpl.confirmed_at | bjtime).strftime('%Y-%m-%d %H:%M') }}{% endif %}</p>{% endif %}
+  {% else %}
+  <p style="margin:0;color:var(--accent-red);">当前状态：草稿或未确认，客户不能正式签署。</p>
+  <p style="margin:8px 0 0;color:var(--ink-3);font-size:0.9rem;">预置内容只是占位草稿，不是医院正式法律文本。请院长替换正文后，再确认可用于正式签署。正文若仍含「{{ draft_mark }}」，不能确认。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <form method="post" action="/admin/adoption/template">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+    <div>
+      <label>标题</label>
+      <input name="title" value="{{ tpl.title or '领养协议' }}" style="width:100%;"/>
+    </div>
+    <div style="margin-top:1rem;">
+      <label>协议正文</label>
+      <textarea name="body_text" style="min-height:320px;width:100%;">{{ tpl.body_text or '' }}</textarea>
+    </div>
+    <div style="margin-top:1rem;">
+      <button type="submit" class="btn">保存模板</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h3 style="margin:0 0 0.75rem;">确认可用于正式签署</h3>
+  <p style="font-size:0.9rem;color:var(--ink-3);">保存后如改过正文，会重新回到草稿。确认前请核对正文已是院长审定版本。</p>
+  <form method="post" action="/admin/adoption/template/confirm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"/>
+    <button type="submit" class="btn">确认可用于正式签署</button>
+  </form>
+</div>
+{% endblock %}

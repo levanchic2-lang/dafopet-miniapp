@@ -84,6 +84,7 @@ from app.models import (
     StocktakeItem,
     RabiesVaccineRecord,
     AdoptionPet,
+    AdoptionAgreementTemplate,
     Invoice,
     InvoiceItem,
     Vaccination,
@@ -426,6 +427,7 @@ _CUSTOMER_SOURCE_ZH = {
     "surgery":            "手术",
     "outpatient":         "门诊",
     "beauty":             "美容",
+    "adoption":           "领养",
 }
 
 def _filter_source_zh(source: str) -> str:
@@ -39419,58 +39421,91 @@ async def exam_upload_mobile_post(
 
 # ── 待领养动物 ────────────────────────────────────────────────────────────────
 
-_ADOPTION_DIR = Path("data/adoption")
-_ADOPTION_STATUS_ZH = {"available": "待领养", "adopted": "已领养", "paused": "暂停"}
+from app.services import adoption as adoption_svc
 
 
-# 领养文件白名单
-_ADOPTION_IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
-_ADOPTION_VIDEO_EXT = {".mp4", ".mov", ".webm"}
-_ADOPTION_DOC_EXT = {".pdf"}
-_ADOPTION_MAX_IMG = 10 * 1024 * 1024   # 10 MB
-_ADOPTION_MAX_VIDEO = 50 * 1024 * 1024 # 50 MB
+def _adoption_http(exc: adoption_svc.AdoptionError) -> HTTPException:
+    return HTTPException(exc.status_code, exc.message)
 
 
-def _save_adoption_file(upload: UploadFile, prefix: str) -> str:
-    _ADOPTION_DIR.mkdir(parents=True, exist_ok=True)
-    ext = Path(upload.filename or "").suffix.lower()
-    # 白名单校验
-    allowed = _ADOPTION_IMG_EXT | _ADOPTION_VIDEO_EXT | _ADOPTION_DOC_EXT
-    if ext not in allowed:
-        raise HTTPException(400, f"不支持的文件类型 {ext}")
-    content = upload.file.read()
-    # 大小限制
-    max_size = _ADOPTION_MAX_VIDEO if ext in _ADOPTION_VIDEO_EXT else _ADOPTION_MAX_IMG
-    if len(content) > max_size:
-        raise HTTPException(413, f"文件超过 {max_size // (1024*1024)}MB 上限")
-    fname = f"{prefix}_{int(datetime.utcnow().timestamp()*1000)}{ext}"
-    dest = _ADOPTION_DIR / fname
-    dest.write_bytes(content)
-    return str(dest)
+def _save_adoption_image(upload: UploadFile, prefix: str) -> str:
+    try:
+        return adoption_svc.save_upload(
+            upload, prefix,
+            allowed=adoption_svc.ADOPTION_IMG_EXT,
+            max_size=adoption_svc.ADOPTION_MAX_IMG,
+        )
+    except adoption_svc.AdoptionError as exc:
+        raise _adoption_http(exc) from exc
+
+
+def _save_adoption_video(upload: UploadFile, prefix: str) -> str:
+    try:
+        return adoption_svc.save_upload(
+            upload, prefix,
+            allowed=adoption_svc.ADOPTION_VIDEO_EXT,
+            max_size=adoption_svc.ADOPTION_MAX_VIDEO,
+        )
+    except adoption_svc.AdoptionError as exc:
+        raise _adoption_http(exc) from exc
+
+
+def _save_adoption_doc(upload: UploadFile, prefix: str) -> str:
+    try:
+        return adoption_svc.save_upload(
+            upload, prefix,
+            allowed=adoption_svc.ADOPTION_DOC_EXT,
+            max_size=adoption_svc.ADOPTION_MAX_IMG,
+        )
+    except adoption_svc.AdoptionError as exc:
+        raise _adoption_http(exc) from exc
+
+
+def _apply_adoption_images(pet: AdoptionPet, uploads: dict[int, UploadFile | None], prefix: str) -> None:
+    for n, upload in uploads.items():
+        if upload and upload.filename:
+            setattr(pet, f"image{n}_path", _save_adoption_image(upload, f"img{n}_{prefix}"))
+
+
+def _public_adoption_or_404(pet: AdoptionPet | None) -> AdoptionPet:
+    if not pet or pet.status == "paused":
+        raise HTTPException(404, "动物不存在或暂不公开")
+    return pet
 
 
 # 公开 API（小程序用）
 @app.get("/api/adoption")
 async def api_adoption_list(db: Session = Depends(get_db)):
-    pets = db.query(AdoptionPet).filter(AdoptionPet.status == "available").order_by(AdoptionPet.sort_order, AdoptionPet.id.desc()).all()
-    result = []
-    for p in pets:
-        result.append({
-            "id": p.id,
-            "name": p.name,
-            "species": p.species,
-            "breed": p.breed,
-            "age_estimate": p.age_estimate,
-            "gender": p.gender,
-            "personality": p.personality,
-            "health_note": p.health_note,
-            "requirements": p.requirements,
-            "has_image1": bool(p.image1_path),
-            "has_image2": bool(p.image2_path),
-            "has_video": bool(p.video_path),
-            "status": p.status,
-        })
-    return result
+    pets = (
+        db.query(AdoptionPet)
+        .filter(AdoptionPet.status == "available")
+        .order_by(AdoptionPet.sort_order, AdoptionPet.id.desc())
+        .all()
+    )
+    return [adoption_svc.public_pet_payload(p) for p in pets]
+
+
+@app.get("/api/adoption/agreement")
+async def api_adoption_agreement(db: Session = Depends(get_db)):
+    tpl = adoption_svc.ensure_template(db)
+    ready = adoption_svc.template_is_ready(tpl)
+    return {
+        "title": tpl.title or "领养协议",
+        "body_text": tpl.body_text or "",
+        "status": tpl.status or "draft",
+        "ready": ready,
+        "draft_mark": adoption_svc.DRAFT_MARK,
+        "message": "" if ready else "领养协议仍是草稿或尚未确认，暂不能正式签署。",
+    }
+
+
+@app.get("/api/adoption/{pet_id}")
+async def api_adoption_detail(pet_id: int, db: Session = Depends(get_db)):
+    pet = _public_adoption_or_404(db.get(AdoptionPet, pet_id))
+    payload = adoption_svc.public_pet_payload(pet)
+    tpl = adoption_svc.ensure_template(db)
+    payload["agreement_ready"] = adoption_svc.template_is_ready(tpl) and pet.status == "available"
+    return payload
 
 
 @app.get("/api/adoption/{pet_id}/image/{n}")
@@ -39478,7 +39513,7 @@ async def api_adoption_image(pet_id: int, n: int, db: Session = Depends(get_db))
     pet = db.get(AdoptionPet, pet_id)
     if not pet:
         raise HTTPException(404)
-    path = pet.image1_path if n == 1 else pet.image2_path
+    path = pet.image_path(n)
     if not path or not Path(path).exists():
         raise HTTPException(404)
     from fastapi.responses import FileResponse
@@ -39494,21 +39529,111 @@ async def api_adoption_video(pet_id: int, db: Session = Depends(get_db)):
     return FileResponse(pet.video_path)
 
 
+@app.post("/api/adoption/{pet_id}/sign")
+async def api_adoption_sign(pet_id: int, payload: dict = Body(...), db: Session = Depends(get_db)):
+    pet = db.get(AdoptionPet, pet_id)
+    if not pet:
+        raise HTTPException(404, "动物不存在")
+    if pet.status == "adopted":
+        raise HTTPException(409, "该动物已被领养")
+    if pet.status != "available":
+        raise HTTPException(409, "该动物暂不可签署领养")
+    tpl = adoption_svc.ensure_template(db)
+    if not adoption_svc.template_is_ready(tpl):
+        raise HTTPException(409, "领养协议仍是草稿或尚未确认，暂不能正式签署")
+    try:
+        signature_path = adoption_svc.save_signature_png(str(payload.get("signature") or ""), pet_id)
+        adopted = adoption_svc.complete_adoption(
+            db,
+            pet_id,
+            adopter_name=str(payload.get("name") or ""),
+            adopter_phone=str(payload.get("phone") or ""),
+            adopter_address=str(payload.get("address") or ""),
+            adopter_id_number=str(payload.get("id_number") or ""),
+            channel="online",
+            signature_path=signature_path,
+            signed_agreement_text=tpl.body_text or "",
+        )
+    except adoption_svc.AdoptionError as exc:
+        raise _adoption_http(exc) from exc
+    return {
+        "ok": True,
+        "status": adopted.status,
+        "status_zh": "已领养",
+        "message": "签署成功，该动物已标记为已领养",
+    }
+
+
 # 后台管理
 @app.get("/admin/adoption", response_class=HTMLResponse)
 async def admin_adoption_list(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
-    pets = db.query(AdoptionPet).order_by(AdoptionPet.sort_order, AdoptionPet.id.desc()).all()
+    pets = adoption_svc.ordered_pets(db)
+    tpl = adoption_svc.ensure_template(db)
     return templates.TemplateResponse(request, "uk/adoption_list.html", {
-        "pets": pets, "status_zh": _ADOPTION_STATUS_ZH,
+        "pets": pets,
+        "status_zh": adoption_svc.ADOPTION_STATUS_ZH,
+        "csrf_token": _get_csrf_token(request),
+        "agreement_ready": adoption_svc.template_is_ready(tpl),
+        "agreement_status": tpl.status,
+        "msg": request.query_params.get("msg"),
+        "err": request.query_params.get("err"),
     })
+
+
+@app.get("/admin/adoption/template", response_class=HTMLResponse)
+async def admin_adoption_template_form(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    tpl = adoption_svc.ensure_template(db)
+    return templates.TemplateResponse(request, "uk/adoption_template.html", {
+        "tpl": tpl,
+        "ready": adoption_svc.template_is_ready(tpl),
+        "draft_mark": adoption_svc.DRAFT_MARK,
+        "csrf_token": _get_csrf_token(request),
+        "msg": request.query_params.get("msg"),
+        "err": request.query_params.get("err"),
+    })
+
+
+@app.post("/admin/adoption/template")
+async def admin_adoption_template_save(
+    request: Request, db: Session = Depends(get_db),
+    title: str = Form("领养协议"), body_text: str = Form(""), csrf_token: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    adoption_svc.save_template(
+        db,
+        title=title,
+        body_text=body_text,
+        updated_by=request.session.get("admin_username", "admin"),
+    )
+    return RedirectResponse("/admin/adoption/template?msg=已保存。正文如有改动，需重新确认后才能正式签署。", status_code=303)
+
+
+@app.post("/admin/adoption/template/confirm")
+async def admin_adoption_template_confirm(
+    request: Request, db: Session = Depends(get_db), csrf_token: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    try:
+        adoption_svc.confirm_template(db, confirmed_by=request.session.get("admin_username", "admin"))
+    except adoption_svc.AdoptionError as exc:
+        return RedirectResponse("/admin/adoption/template?err=" + quote(exc.message), status_code=303)
+    return RedirectResponse("/admin/adoption/template?msg=已确认，客户可以正式签署领养协议", status_code=303)
 
 
 @app.get("/admin/adoption/new", response_class=HTMLResponse)
 async def admin_adoption_new_form(request: Request):
     require_admin(request)
     return templates.TemplateResponse(request, "uk/adoption_form.html", {
-        "pet": None, "status_zh": _ADOPTION_STATUS_ZH,
+        "pet": None,
+        "status_zh": adoption_svc.ADOPTION_STATUS_ZH,
+        "csrf_token": _get_csrf_token(request),
+        "sterilized_zh": adoption_svc.STERILIZED_ZH,
+        "vaccinated_zh": adoption_svc.VACCINATED_ZH,
+        "dewormed_zh": adoption_svc.DEWORMED_ZH,
     })
 
 
@@ -39517,27 +39642,49 @@ async def admin_adoption_create(request: Request, db: Session = Depends(get_db),
     name: str = Form(""), species: str = Form("cat"), breed: str = Form(""),
     age_estimate: str = Form(""), gender: str = Form("unknown"),
     personality: str = Form(""), health_note: str = Form(""), requirements: str = Form(""),
-    sort_order: int = Form(0), csrf_token: str = Form(""),
+    sterilized: str = Form("unknown"), vaccinated: str = Form("unknown"), dewormed: str = Form("unknown"),
+    status: str = Form("paused"), csrf_token: str = Form(""),
     image1: UploadFile = File(None), image2: UploadFile = File(None),
+    image3: UploadFile = File(None), image4: UploadFile = File(None),
+    image5: UploadFile = File(None), image6: UploadFile = File(None),
     video: UploadFile = File(None),
 ):
     require_admin(request)
     _require_csrf(request, csrf_token)
+    if not name.strip():
+        return RedirectResponse("/admin/adoption/new?err=" + quote("请填写名字"), status_code=303)
+    publish_status = status if status in {"available", "paused"} else "paused"
     pet = AdoptionPet(
         name=name.strip(), species=species, breed=breed.strip(),
         age_estimate=age_estimate.strip(), gender=gender,
         personality=personality.strip(), health_note=health_note.strip(),
-        requirements=requirements.strip(), sort_order=sort_order,
+        requirements=requirements.strip(),
+        sterilized=adoption_svc.normalize_health_flag(sterilized),
+        vaccinated=adoption_svc.normalize_health_flag(vaccinated),
+        dewormed=adoption_svc.normalize_health_flag(dewormed),
+        status=publish_status,
+        sort_order=adoption_svc.next_sort_order(db),
     )
-    if image1 and image1.filename:
-        pet.image1_path = _save_adoption_file(image1, f"img1_{name}")
-    if image2 and image2.filename:
-        pet.image2_path = _save_adoption_file(image2, f"img2_{name}")
+    _apply_adoption_images(pet, {1: image1, 2: image2, 3: image3, 4: image4, 5: image5, 6: image6}, name)
     if video and video.filename:
-        pet.video_path = _save_adoption_file(video, f"video_{name}")
+        pet.video_path = _save_adoption_video(video, f"video_{name}")
     db.add(pet)
     db.commit()
     return RedirectResponse("/admin/adoption?msg=已添加", status_code=303)
+
+
+@app.post("/admin/adoption/{pet_id}/move")
+async def admin_adoption_move(
+    pet_id: int, request: Request, db: Session = Depends(get_db),
+    direction: str = Form("up"), csrf_token: str = Form(""),
+):
+    require_admin(request)
+    _require_csrf(request, csrf_token)
+    try:
+        adoption_svc.move_pet(db, pet_id, "up" if direction == "up" else "down")
+    except adoption_svc.AdoptionError as exc:
+        raise _adoption_http(exc) from exc
+    return RedirectResponse("/admin/adoption?msg=已调整顺序", status_code=303)
 
 
 @app.get("/admin/adoption/{pet_id}", response_class=HTMLResponse)
@@ -39546,9 +39693,19 @@ async def admin_adoption_detail(pet_id: int, request: Request, db: Session = Dep
     pet = db.get(AdoptionPet, pet_id)
     if not pet:
         raise HTTPException(404)
+    customer = db.get(Customer, pet.customer_id) if pet.customer_id else None
+    medical_pet = db.get(Pet, pet.medical_pet_id) if pet.medical_pet_id else None
     return templates.TemplateResponse(request, "uk/adoption_form.html", {
-        "pet": pet, "status_zh": _ADOPTION_STATUS_ZH,
+        "pet": pet,
+        "status_zh": adoption_svc.ADOPTION_STATUS_ZH,
+        "csrf_token": _get_csrf_token(request),
+        "sterilized_zh": adoption_svc.STERILIZED_ZH,
+        "vaccinated_zh": adoption_svc.VACCINATED_ZH,
+        "dewormed_zh": adoption_svc.DEWORMED_ZH,
+        "customer": customer,
+        "medical_pet": medical_pet,
         "msg": request.query_params.get("msg"),
+        "err": request.query_params.get("err"),
     })
 
 
@@ -39557,8 +39714,11 @@ async def admin_adoption_edit(pet_id: int, request: Request, db: Session = Depen
     name: str = Form(""), species: str = Form("cat"), breed: str = Form(""),
     age_estimate: str = Form(""), gender: str = Form("unknown"),
     personality: str = Form(""), health_note: str = Form(""), requirements: str = Form(""),
-    sort_order: int = Form(0), status: str = Form("available"), csrf_token: str = Form(""),
+    sterilized: str = Form("unknown"), vaccinated: str = Form("unknown"), dewormed: str = Form("unknown"),
+    status: str = Form("paused"), csrf_token: str = Form(""),
     image1: UploadFile = File(None), image2: UploadFile = File(None),
+    image3: UploadFile = File(None), image4: UploadFile = File(None),
+    image5: UploadFile = File(None), image6: UploadFile = File(None),
     video: UploadFile = File(None),
 ):
     require_admin(request)
@@ -39569,14 +39729,15 @@ async def admin_adoption_edit(pet_id: int, request: Request, db: Session = Depen
     pet.name = name.strip(); pet.species = species; pet.breed = breed.strip()
     pet.age_estimate = age_estimate.strip(); pet.gender = gender
     pet.personality = personality.strip(); pet.health_note = health_note.strip()
-    pet.requirements = requirements.strip(); pet.sort_order = sort_order
-    pet.status = status
-    if image1 and image1.filename:
-        pet.image1_path = _save_adoption_file(image1, f"img1_{pet_id}")
-    if image2 and image2.filename:
-        pet.image2_path = _save_adoption_file(image2, f"img2_{pet_id}")
+    pet.requirements = requirements.strip()
+    pet.sterilized = adoption_svc.normalize_health_flag(sterilized)
+    pet.vaccinated = adoption_svc.normalize_health_flag(vaccinated)
+    pet.dewormed = adoption_svc.normalize_health_flag(dewormed)
+    if pet.status != "adopted":
+        pet.status = status if status in {"available", "paused"} else pet.status
+    _apply_adoption_images(pet, {1: image1, 2: image2, 3: image3, 4: image4, 5: image5, 6: image6}, str(pet_id))
     if video and video.filename:
-        pet.video_path = _save_adoption_file(video, f"video_{pet_id}")
+        pet.video_path = _save_adoption_video(video, f"video_{pet_id}")
     pet.updated_at = datetime.utcnow()
     db.commit()
     return RedirectResponse(f"/admin/adoption/{pet_id}?msg=已保存", status_code=303)
@@ -39585,18 +39746,34 @@ async def admin_adoption_edit(pet_id: int, request: Request, db: Session = Depen
 @app.post("/admin/adoption/{pet_id}/adopt")
 async def admin_adoption_mark_adopted(pet_id: int, request: Request, db: Session = Depends(get_db),
     csrf_token: str = Form(""), agreement: UploadFile = File(None),
+    adopter_name: str = Form(""), adopter_phone: str = Form(""),
+    adopter_address: str = Form(""), adopter_id_number: str = Form(""),
 ):
     require_admin(request)
     _require_csrf(request, csrf_token)
     pet = db.get(AdoptionPet, pet_id)
     if not pet:
         raise HTTPException(404)
-    pet.status = "adopted"
-    if agreement and agreement.filename:
-        pet.adoption_agreement_path = _save_adoption_file(agreement, f"agreement_{pet_id}")
-    pet.updated_at = datetime.utcnow()
-    db.commit()
-    return RedirectResponse(f"/admin/adoption/{pet_id}?msg=已标记为已领养", status_code=303)
+    if pet.status == "adopted":
+        return RedirectResponse(f"/admin/adoption/{pet_id}?err=" + quote("该动物已是已领养"), status_code=303)
+    if not agreement or not agreement.filename:
+        return RedirectResponse(f"/admin/adoption/{pet_id}?err=" + quote("补录已领养必须上传已签署的协议"), status_code=303)
+    try:
+        agreement_path = _save_adoption_doc(agreement, f"agreement_{pet_id}")
+        adoption_svc.complete_adoption(
+            db,
+            pet_id,
+            adopter_name=adopter_name,
+            adopter_phone=adopter_phone,
+            adopter_address=adopter_address,
+            adopter_id_number=adopter_id_number,
+            channel="paper",
+            agreement_path=agreement_path,
+            signed_agreement_text="线下已签署纸质协议，由后台补录。",
+        )
+    except adoption_svc.AdoptionError as exc:
+        return RedirectResponse(f"/admin/adoption/{pet_id}?err=" + quote(exc.message), status_code=303)
+    return RedirectResponse(f"/admin/adoption/{pet_id}?msg=已补录为已领养，并完成建档", status_code=303)
 
 
 @app.post("/admin/adoption/{pet_id}/delete")
@@ -39621,6 +39798,16 @@ async def admin_adoption_agreement(pet_id: int, request: Request, db: Session = 
         raise HTTPException(404)
     from fastapi.responses import FileResponse
     return FileResponse(pet.adoption_agreement_path)
+
+
+@app.get("/admin/adoption/{pet_id}/signature")
+async def admin_adoption_signature(pet_id: int, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    pet = db.get(AdoptionPet, pet_id)
+    if not pet or not pet.signature_path or not Path(pet.signature_path).exists():
+        raise HTTPException(404)
+    from fastapi.responses import FileResponse
+    return FileResponse(pet.signature_path)
 
 
 # ── 日历视图 ──────────────────────────────────────────────────────────────────

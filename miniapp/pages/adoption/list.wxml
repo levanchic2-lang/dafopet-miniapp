@@ -21,7 +21,7 @@
       <view class="card-body">
         <view class="card-name">{{item.name}}</view>
         <view class="card-meta">
-          {{item.species === 'cat' ? '猫' : item.species === 'dog' ? '狗' : '其他'}}
+          {{item.species === 'cat' ? '猫' : item.species === 'dog' ? '犬' : '其他'}}
           <text wx:if="{{item.breed}}"> · {{item.breed}}</text>
           <text wx:if="{{item.age_estimate}}"> · {{item.age_estimate}}</text>
           <text wx:if="{{item.gender === 'male'}}"> · 公</text>

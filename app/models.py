@@ -869,12 +869,52 @@ class AdoptionPet(Base):
     personality: Mapped[str] = mapped_column(Text, default="")
     health_note: Mapped[str] = mapped_column(Text, default="")
     requirements: Mapped[str] = mapped_column(Text, default="")        # 领养要求
+    sterilized: Mapped[str] = mapped_column(String(20), default="unknown")  # unknown/yes/no
+    vaccinated: Mapped[str] = mapped_column(String(20), default="unknown")
+    dewormed: Mapped[str] = mapped_column(String(20), default="unknown")
     image1_path: Mapped[str] = mapped_column(String(512), default="")
     image2_path: Mapped[str] = mapped_column(String(512), default="")
+    image3_path: Mapped[str] = mapped_column(String(512), default="")
+    image4_path: Mapped[str] = mapped_column(String(512), default="")
+    image5_path: Mapped[str] = mapped_column(String(512), default="")
+    image6_path: Mapped[str] = mapped_column(String(512), default="")
     video_path: Mapped[str] = mapped_column(String(512), default="")
-    status: Mapped[str] = mapped_column(String(20), default="available")  # available/adopted/paused
+    status: Mapped[str] = mapped_column(String(20), default="paused")  # available/adopted/paused
     adoption_agreement_path: Mapped[str] = mapped_column(String(512), default="")
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    adopter_name: Mapped[str] = mapped_column(String(120), default="")
+    adopter_phone: Mapped[str] = mapped_column(String(40), default="")
+    adopter_address: Mapped[str] = mapped_column(String(500), default="")
+    adopter_id_number: Mapped[str] = mapped_column(String(40), default="")
+    adopted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    adoption_channel: Mapped[str] = mapped_column(String(20), default="")  # online / paper
+    signature_path: Mapped[str] = mapped_column(String(512), default="")
+    signed_agreement_text: Mapped[str] = mapped_column(Text, default="")
+    customer_id: Mapped[Optional[int]] = mapped_column(ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, default=None)
+    medical_pet_id: Mapped[Optional[int]] = mapped_column(ForeignKey("pets.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    customer = relationship("Customer", foreign_keys=[customer_id])
+    medical_pet = relationship("Pet", foreign_keys=[medical_pet_id])
+
+    def image_path(self, n: int) -> str:
+        if n < 1 or n > 6:
+            return ""
+        return getattr(self, f"image{n}_path", "") or ""
+
+
+class AdoptionAgreementTemplate(Base):
+    """领养协议模板。默认草稿，院长确认后才允许客户正式签署。"""
+    __tablename__ = "adoption_agreement_templates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(120), default="领养协议")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="draft")  # draft / confirmed
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    confirmed_by: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[str] = mapped_column(String(80), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

@@ -1,11 +1,20 @@
 {% extends "uk/_base.html" %}
-{% block title %}{% if item %}编辑待领养{% else %}新建待领养{% endif %} · 大风动物医院{% endblock %}
+{% block title %}{% if pet %}编辑待领养{% else %}新建待领养{% endif %} · 大风动物医院{% endblock %}
+{% block footer %}
+<footer class="uk-footer">待领养信息由医院发布 · 公开前请确认资料完整 · 领养需签署协议并完成建档</footer>
+{% endblock %}
 {% block body %}
-<style>{% include "uk/_chrome.css" %}</style>
-<div class="ukc-bc"><a href="/admin">后台</a><span class="sep">/</span><a href="/admin/adoption">待领养管理</a><span class="sep">/</span><span>{% if item %}编辑{% else %}新建{% endif %}</span></div>
+<style>
+{% include "uk/_chrome.css" %}
+.uk-wrap label { display:block; margin:10px 0 6px; }
+.uk-wrap input, .uk-wrap select, .uk-wrap textarea { width:100%; box-sizing:border-box; }
+.uk-wrap .row2 input, .uk-wrap .row2 select { width:100% !important; }
+.uk-wrap textarea { min-height:80px; }
+</style>
+<div class="ukc-bc"><a href="/admin">后台</a><span class="sep">/</span><a href="/admin/adoption">待领养管理</a><span class="sep">/</span><span>{% if pet %}编辑{% else %}新建{% endif %}</span></div>
 <div class="ukc-head">
   <div>
-    <h1>{% if item %}编&nbsp;辑&nbsp;待&nbsp;领&nbsp;养{% else %}新&nbsp;建&nbsp;待&nbsp;领&nbsp;养{% endif %}
+    <h1>{% if pet %}编&nbsp;辑&nbsp;待&nbsp;领&nbsp;养{% else %}新&nbsp;建&nbsp;待&nbsp;领&nbsp;养{% endif %}
       <span class="sub">登记待领养动物基础信息</span>
     </h1>
   </div>

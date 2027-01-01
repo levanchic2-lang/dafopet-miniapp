@@ -27,24 +27,62 @@ Page({
         imageUrl: p.has_image1 ? `${this.data.apiBase}/api/adoption/${p.id}/image/1` : "",
       };
     }
-    return { title: "这些猫狗在等你回家 · 大风动物医院" };
+    return { title: "这些猫狗在等你回家 · 大风动物医院", query: "" };
   },
-  data: { pet: null, images: [], apiBase: "" },
+  data: { pet: null, images: [], apiBase: "", loadError: "", shareHint: false },
 
   onLoad(options) {
-    const id = parseInt(options.id || "0");
+    const id = parseInt((options && (options.id || options.pet_id)) || "0", 10);
     const base = app.globalData.apiBase;
     this.setData({ apiBase: base });
-    if (!id) return;
-    getJson("/api/adoption").then(list => {
-      const pet = list.find(p => p.id === id);
-      if (!pet) return;
+    if (wx.showShareMenu) {
+      wx.showShareMenu({
+        withShareTicket: true,
+        menus: ["shareAppMessage", "shareTimeline"],
+      });
+    }
+    if (!id) {
+      this.setData({ loadError: "未找到这只动物" });
+      return;
+    }
+    this._load(id);
+  },
+
+  _load(id) {
+    getJson("/api/adoption/" + id).then(pet => {
+      if (!pet || !pet.id) {
+        this.setData({ loadError: "未找到这只动物", pet: null });
+        return;
+      }
       wx.setNavigationBarTitle({ title: pet.name || "待领养动物" });
-      const images = [];
-      if (pet.has_image1) images.push(`${base}/api/adoption/${id}/image/1`);
-      if (pet.has_image2) images.push(`${base}/api/adoption/${id}/image/2`);
-      this.setData({ pet, images });
+      const images = (pet.image_indexes || []).map(n => `${this.data.apiBase}/api/adoption/${id}/image/${n}`);
+      this.setData({ pet, images, loadError: "" });
+    }).catch(() => {
+      this.setData({ loadError: "该动物暂不公开或不存在", pet: null });
     });
+  },
+
+  onShowShareHint() {
+    this.setData({ shareHint: true });
+    wx.showModal({
+      title: "转发这只动物",
+      content: "请点右上角「···」，选择转发给好友或分享到朋友圈。小程序不能代您自动发朋友圈。好友打开后会进入这只动物的详情。",
+      showCancel: false,
+    });
+  },
+
+  onApplyAdopt() {
+    const pet = this.data.pet;
+    if (!pet || !pet.id) return;
+    if (pet.status === "adopted") {
+      wx.showToast({ title: "该动物已领养", icon: "none" });
+      return;
+    }
+    if (pet.status !== "available") {
+      wx.showToast({ title: "当前不可申请领养", icon: "none" });
+      return;
+    }
+    wx.navigateTo({ url: `/pages/adoption/sign?id=${pet.id}` });
   },
 
   onCallPhone() {
